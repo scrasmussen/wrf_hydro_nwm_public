@@ -4,6 +4,13 @@ module module_HYDRO_io
      use module_mpp_reachls,  only: ReachLS_decomp, reachls_wreal, ReachLS_write_io, &
                                     ReachLS_wInt, reachls_wreal2, TONODE2RSL, TONODE2RSL8, gbcastvalue
      use MODULE_mpp_GWBUCKET, only: gw_write_io_real, gw_write_io_int
+     use module_hydro_parallel_io, only: hydro_par_read_lsm2d, hydro_par_read_rt2d,     &
+                                         hydro_par_read_rt2d_int, hydro_par_read_rt2d_int8, &
+                                         hydro_par_lsm2d_from, hydro_par_rt2d_from,     &
+                                         hydro_par_open, hydro_par_close, hydro_par_is_open
+     use module_hydro_io_timer, only: iot_begin, iot_end, iot_add, iot_add_bytes, iot_now, &
+                                      IOT_HYDRO_RST, IOT_DEFINE, IOT_GATHER, IOT_PUT,     &
+                                      IOT_ONED, IOT_CLOSE
 #endif
    use Module_Date_utilities_rt, only: geth_newdate
    use module_HYDRO_utils, only: get_dist_ll
@@ -109,14 +116,16 @@ module module_HYDRO_io
 #ifdef HYDRO_D
          write(6,*) "start to read variable ", var_name
 #endif
-         if(my_id .eq. IO_id) then
-            allocate(buff_g (global_nx,global_ny) )
-            status = get2d_real(var_name,buff_g,global_nx,global_ny,fileName)
-         else
-            allocate(buff_g (1,1) )
+         if (.not. hydro_par_read_lsm2d(fileName, var_name, out_buff, ix, jx)) then
+            if(my_id .eq. IO_id) then
+               allocate(buff_g (global_nx,global_ny) )
+               status = get2d_real(var_name,buff_g,global_nx,global_ny,fileName)
+            else
+               allocate(buff_g (1,1) )
+            end if
+            call decompose_data_real(buff_g,out_buff)
+            if(allocated(buff_g)) deallocate(buff_g)
          end if
-         call decompose_data_real(buff_g,out_buff)
-         if(allocated(buff_g)) deallocate(buff_g)
 #endif
 #else
          status = get2d_real(var_name,out_buff,ix,jx,fileName)
@@ -1081,6 +1090,7 @@ end subroutine get_albedo12m_netcdf
          if(present(fatalErr)) fatalErr_local=fatalErr
 
 #ifdef MPP_LAND
+       if (.not. hydro_par_read_rt2d(fileName, var_name, inv, IXRT, JXRT, flipY=.true.)) then
          if(my_id .eq. io_id) then
 
               allocate(g_inv_tmp(global_rt_nx,global_rt_ny))
@@ -1102,6 +1112,7 @@ end subroutine get_albedo12m_netcdf
          endif
          call decompose_RT_real(g_inv,inv,global_rt_nx,global_rt_ny,IXRT,JXRT)
          if(allocated(g_inv)) deallocate(g_inv)
+       endif
 #else
          inv_tmp = -9999.9
          iret =  get2d_real(var_name,inv_tmp,ixrt,jxrt,&
@@ -1134,6 +1145,7 @@ end subroutine get_albedo12m_netcdf
          if(present(fatalErr)) fatalErr_local=fatalErr
 
 #ifdef MPP_LAND
+       if (.not. hydro_par_read_rt2d_int(fileName, var_name, inv, IXRT, JXRT, flipY=.true.)) then
          if(my_id .eq. io_id) then
               allocate(g_inv_tmp(global_rt_nx,global_rt_ny))
               allocate(g_inv(global_rt_nx,global_rt_ny))
@@ -1153,6 +1165,7 @@ end subroutine get_albedo12m_netcdf
          call decompose_RT_int(g_inv,inv,global_rt_nx,global_rt_ny,IXRT,JXRT)
          if(allocated(g_inv_tmp)) deallocate(g_inv_tmp)
          if(allocated(g_inv)) deallocate(g_inv)
+       endif
 #else
          call  get2d_int(var_name,inv_tmp,ixrt,jxrt,&
                      trim(fileName), fatalErr=fatalErr_local)
@@ -1183,6 +1196,7 @@ end subroutine get_albedo12m_netcdf
          if(present(fatalErr)) fatalErr_local=fatalErr
 
 #ifdef MPP_LAND
+   if (.not. hydro_par_read_rt2d_int8(fileName, var_name, inv, IXRT, JXRT, flipY=.true.)) then
      if(my_id .eq. io_id) then
           allocate(g_inv_tmp(global_rt_nx,global_rt_ny))
           allocate(g_inv(global_rt_nx,global_rt_ny))
@@ -1202,6 +1216,7 @@ end subroutine get_albedo12m_netcdf
      call decompose_RT_int8(g_inv,inv,global_rt_nx,global_rt_ny,IXRT,JXRT)
      if(allocated(g_inv_tmp)) deallocate(g_inv_tmp)
      if(allocated(g_inv)) deallocate(g_inv)
+   endif
 #else
          call  get2d_int(var_name,inv_tmp,ixrt,jxrt,&
                  trim(fileName), fatalErr=fatalErr_local)
@@ -5812,6 +5827,12 @@ end subroutine mpp_output_chrt
              dimid_ixrt, dimid_jxrt, varid, &
              dimid_links, dimid_basns, dimid_soil, dimid_lakes
     integer :: iret
+#ifdef MPP_LAND
+    real(8) :: t0
+
+    call iot_begin(IOT_HYDRO_RST)
+    t0 = iot_now()
+#endif
 
 
 #ifdef MPP_LAND
@@ -5986,6 +6007,9 @@ end subroutine mpp_output_chrt
 
 #ifdef MPP_LAND
 endif  ! my_id .eq. io_id
+#endif
+#ifdef MPP_LAND
+call iot_add(IOT_DEFINE, t0)
 #endif
 
 if( nlst(did)%channel_only       .eq. 0 .and. &
@@ -6180,9 +6204,16 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
 
 
 #ifdef MPP_LAND
+        t0 = iot_now()
+#endif
+#ifdef MPP_LAND
         if(IO_id.eq.my_id) &
 #endif
         iret = nf90_close(ncid)
+#ifdef MPP_LAND
+        call iot_add(IOT_CLOSE, t0)
+        call iot_end(IOT_HYDRO_RST)
+#endif
 
         end subroutine RESTART_OUT_nc
 
@@ -6366,19 +6397,25 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
            real, dimension(ix,jx):: inVar
 #ifdef MPP_LAND
            real, allocatable, dimension(:,:) :: varTmp
+           real(8) :: t0
            if(my_id .eq. io_id ) then
                allocate(varTmp(global_rt_nx, global_rt_ny))
            else
                allocate(varTmp(1,1))
            endif
+           t0 = iot_now()
            call write_IO_rt_real(inVar,varTmp)
+           call iot_add(IOT_GATHER, t0)
            if(my_id .eq. IO_id) then
+              t0 = iot_now()
               iret = nf90_inq_varid(ncid,varName, varid)
               if(iret .eq. 0) then
                  iret = nf90_put_var(ncid, varid, varTmp, (/1,1/), (/global_rt_nx,global_rt_ny/))
               else
                  write(6,*) "Error: variable not defined in rst file before write: ", varName
               endif
+              call iot_add(IOT_PUT, t0)
+              call iot_add_bytes(4.0d0*global_rt_nx*global_rt_ny)
            endif
            if(allocated(varTmp))  deallocate(varTmp)
 #else
@@ -6401,9 +6438,13 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
            integer k
 #ifdef MPP_LAND
            real varTmp(global_rt_nx,global_rt_ny)
+           real(8) :: t0
            do k = 1, nsoil
+              t0 = iot_now()
               call write_IO_rt_real(inVar(:,:,k),varTmp(:,:))
+              call iot_add(IOT_GATHER, t0)
               if(my_id .eq. IO_id) then
+                 t0 = iot_now()
                  if( k .lt. 10) then
                     write(tmpStr, '(i1)') k
                  else
@@ -6411,6 +6452,8 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
                  endif
                  iret = nf90_inq_varid(ncid,varName//trim(tmpStr), varid)
                  iret = nf90_put_var(ncid, varid, varTmp, (/1,1/), (/global_rt_nx,global_rt_ny/))
+                 call iot_add(IOT_PUT, t0)
+                 call iot_add_bytes(4.0d0*global_rt_nx*global_rt_ny)
               endif
            end do
 #else
@@ -6434,10 +6477,16 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
 
 #ifdef MPP_LAND
            real varTmp(global_nx,global_ny)
+           real(8) :: t0
+           t0 = iot_now()
            call write_IO_real(inVar,varTmp)
+           call iot_add(IOT_GATHER, t0)
            if(my_id .eq. IO_id) then
+              t0 = iot_now()
               iret = nf90_inq_varid(ncid,varName, varid)
               iret = nf90_put_var(ncid, varid, varTmp, (/1,1/), (/global_nx,global_ny/))
+              call iot_add(IOT_PUT, t0)
+              call iot_add_bytes(4.0d0*global_nx*global_ny)
            endif
 #else
            iret = nf90_inq_varid(ncid,varName, varid)
@@ -6456,9 +6505,13 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
 
 #ifdef MPP_LAND
            real varTmp(global_nx,global_ny)
+           real(8) :: t0
            do k = 1, nsoil
+              t0 = iot_now()
               call write_IO_real(inVar(:,:,k),varTmp(:,:))
+              call iot_add(IOT_GATHER, t0)
               if(my_id .eq. IO_id) then
+                 t0 = iot_now()
                  if( k .lt. 10) then
                     write(tmpStr, '(i1)') k
                  else
@@ -6466,6 +6519,8 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
                  endif
                 iret = nf90_inq_varid(ncid,varName//trim(tmpStr), varid)
                 iret = nf90_put_var(ncid, varid, varTmp, (/1,1/), (/global_nx,global_ny/))
+                call iot_add(IOT_PUT, t0)
+                call iot_add_bytes(4.0d0*global_nx*global_ny)
               endif
            end do
 #else
@@ -6492,8 +6547,10 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
            real inVar(n)
 #ifdef MPP_LAND
            integer:: nodelist(n)
+           real(8) :: t0
            if(n .eq. 0) return
 
+           t0 = iot_now()
            call write_lake_real(inVar,nodelist,n)
            if(my_id .eq. IO_id) then
 #endif
@@ -6501,6 +6558,7 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
               iret = nf90_put_var(ncid, varid, inVar, (/1/), (/n/))
 #ifdef MPP_LAND
            endif
+           call iot_add(IOT_ONED, t0)
 #endif
         end subroutine w_rst_crt_nc1_lake
 
@@ -6517,6 +6575,7 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
 #ifdef MPP_LAND
            integer:: gnlinksl
            real,allocatable,dimension(:) :: g_var
+           real(8) :: t0
            if(my_id .eq. io_id) then
                 allocate(g_var(gnlinksl))
                 g_var  = 0
@@ -6524,11 +6583,13 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
                 allocate(g_var(1) )
            endif
 
+           t0 = iot_now()
            call ReachLS_write_io(inVar, g_var)
            if(my_id .eq. IO_id) then
               iret = nf90_inq_varid(ncid,varName, varid)
               iret = nf90_put_var(ncid, varid, g_var, (/1/), (/gnlinksl/))
            endif
+           call iot_add(IOT_ONED, t0)
            if(allocated(g_var)) deallocate(g_var)
 #else
            n = size(inVar,1)
@@ -6551,6 +6612,7 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
 #ifdef MPP_LAND
            integer:: gnlinksl
            real*8,allocatable,dimension(:) :: g_var
+           real(8) :: t0
            if(my_id .eq. io_id) then
                 allocate(g_var(gnlinksl))
                 g_var  = 0
@@ -6558,11 +6620,13 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
                 allocate(g_var(1) )
            endif
 
+           t0 = iot_now()
            call ReachLS_write_io(inVar, g_var)
            if(my_id .eq. IO_id) then
               iret = nf90_inq_varid(ncid,varName, varid)
               iret = nf90_put_var(ncid, varid, g_var, (/1/), (/gnlinksl/))
            endif
+           call iot_add(IOT_ONED, t0)
            if(allocated(g_var)) deallocate(g_var)
 #else
            n = size(inVar,1)
@@ -6585,10 +6649,13 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
 #ifdef MPP_LAND
            integer:: gnlinks, map_l2g(n)
            real g_var(gnlinks)
+           real(8) :: t0
+           t0 = iot_now()
            call write_chanel_real(inVar,map_l2g,gnlinks,n,g_var)
            if(my_id .eq. IO_id) then
               iret = nf90_inq_varid(ncid,varName, varid)
               iret = nf90_put_var(ncid, varid, g_var, (/1/), (/gnlinks/))
+              call iot_add(IOT_ONED, t0)
 #else
               iret = nf90_inq_varid(ncid,varName, varid)
               iret = nf90_put_var(ncid, varid, inVar, (/1/), (/n/))
@@ -6623,6 +6690,8 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
       integer i, j, k
       real, allocatable,dimension(:) :: buf
 #ifdef MPP_LAND
+      real(8) :: t0
+      t0 = iot_now()
       if (my_id .eq. IO_id) then
         allocate(buf(gnumbasns))
       else
@@ -6636,6 +6705,9 @@ end if  ! end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
       end do
 #endif
       call w_rst_crt_nc1g(ncid,gnumbasns,buf,vName)
+#ifdef MPP_LAND
+      call iot_add(IOT_ONED, t0)
+#endif
       if(allocated(buf)) deallocate(buf)
    end subroutine w_rst_gwbucket_real
 
@@ -6659,12 +6731,23 @@ subroutine RESTART_IN_NC(inFile,did)
 
 implicit none
 character(len=*) inFile
-integer :: ierr, iret,ncid, did
+integer :: ierr, iret, did
+!! VOLATILE: ncid is pre-set to -1 below and then opened into. CCE 19 at -O2
+!! can keep the -1 across a successful nf90_open (reproduced standalone; see
+!! hydro_par_open in module_hydro_parallel_io.F90).
+integer, volatile :: ncid
 integer :: channel_only_in, channelBucket_only_in
 integer :: i, j
 
 
+ncid = -1
 #ifdef MPP_LAND
+!! Try a parallel open first. An ncid that is valid on every rank is what lets
+!! read_rst_* below fetch their own tile directly, instead of rank IO_id
+!! reading each global plane and scattering it.
+if (hydro_par_open(trim(inFile), ncid)) then
+   iret = 0
+else
 if(IO_id .eq. my_id) then
 #endif
 !open a netcdf file
@@ -6672,6 +6755,7 @@ if(IO_id .eq. my_id) then
 #ifdef MPP_LAND
 endif
 call mpp_land_bcast_int1(iret)
+endif
 #endif
 if (iret /= 0) then
    write(*,'("Problem opening file: ''", A, "''")') &
@@ -6883,9 +6967,14 @@ end if  !  end if(nlst_rt(did)%SUBRTSWCRT  .eq. 1 .or. &
 !end if
 
 #ifdef MPP_LAND
-if(my_id .eq. IO_id) &
-#endif
+if (hydro_par_is_open(ncid)) then
+   call hydro_par_close(ncid)
+else if(my_id .eq. IO_id) then
+   iret =  nf90_close(ncid)
+endif
+#else
      iret =  nf90_close(ncid)
+#endif
 #ifdef HYDRO_D
 write(6,*) "end of RESTART_IN"
 call flush(6)
@@ -6907,14 +6996,16 @@ end subroutine RESTART_IN_nc
 #endif
 
          do i = 1, nsoil
-#ifdef MPP_LAND
-         if(my_id .eq. IO_id) then
-#endif
+                 !! every rank needs the name: the parallel read below looks it
+                 !! up itself rather than relying on rank IO_id's varid
                  if( i .lt. 10) then
                     write(tmpStr, '(i1)') i
                  else
                     write(tmpStr, '(i2)') i
                  endif
+#ifdef MPP_LAND
+         if(my_id .eq. IO_id) then
+#endif
            iret = nf90_inq_varid(ncid,  trim(varStr)//trim(tmpStr),  varid)
 #ifdef MPP_LAND
          endif
@@ -6931,10 +7022,13 @@ end subroutine RESTART_IN_nc
          print*, "read restart variable ", varStr//trim(tmpStr)
 #endif
 #ifdef MPP_LAND
-         if(my_id .eq. IO_id) &
-            iret = nf90_get_var(ncid, varid, xtmp)
+         if (.not. hydro_par_lsm2d_from(ncid, trim(varStr)//trim(tmpStr), &
+                                        var(:,:,i), ix, jx)) then
+            if(my_id .eq. IO_id) &
+               iret = nf90_get_var(ncid, varid, xtmp)
 
             call decompose_data_real(xtmp(:,:), var(:,:,i))
+         endif
 #else
             iret = nf90_get_var(ncid, varid, var(:,:,i))
 #endif
@@ -6967,10 +7061,12 @@ end subroutine RESTART_IN_nc
          print*, "read restart variable ", varStr
 #endif
 #ifdef MPP_LAND
-         if(my_id .eq. IO_id) &
-            iret = nf90_get_var(ncid, varid, xtmp)
+         if (.not. hydro_par_lsm2d_from(ncid, trim(varStr), var, ix, jx)) then
+            if(my_id .eq. IO_id) &
+               iret = nf90_get_var(ncid, varid, xtmp)
 
-         call decompose_data_real(xtmp, var)
+            call decompose_data_real(xtmp, var)
+         endif
 #else
             var = 0.0
             iret = nf90_get_var(ncid, varid, var)
@@ -7010,8 +7106,14 @@ end subroutine RESTART_IN_nc
          print*, "read restart variable ", varStr//trim(tmpStr)
 #endif
 #ifdef MPP_LAND
-         iret = nf90_get_var(ncid, varid, xtmp)
+         if (.not. hydro_par_rt2d_from(ncid, trim(varStr)//trim(tmpStr), &
+                                       var(:,:,i), ix, jx)) then
+            !! only IO_id holds a valid ncid on the serial path; reading on the
+            !! others would pull the whole global plane onto every rank
+            if(my_id .eq. IO_id) &
+               iret = nf90_get_var(ncid, varid, xtmp)
             call decompose_RT_real(xtmp(:,:),var(:,:,i),global_rt_nx,global_rt_ny,ix,jx)
+         endif
 #else
          iret = nf90_get_var(ncid, varid, var(:,:,i))
 #endif
@@ -7040,9 +7142,11 @@ end subroutine RESTART_IN_nc
          print*, "read restart variable ", varStr
 #endif
 #ifdef MPP_LAND
-         if(my_id .eq. IO_id) &
-             iret = nf90_get_var(ncid, varid, xtmp)
-         call decompose_RT_real(xtmp,var,global_rt_nx,global_rt_ny,ix,jx)
+         if (.not. hydro_par_rt2d_from(ncid, trim(varStr), var, ix, jx)) then
+            if(my_id .eq. IO_id) &
+                iret = nf90_get_var(ncid, varid, xtmp)
+            call decompose_RT_real(xtmp,var,global_rt_nx,global_rt_ny,ix,jx)
+         endif
 #else
             iret = nf90_get_var(ncid, varid, var)
 #endif
@@ -7078,10 +7182,12 @@ end subroutine RESTART_IN_nc
          print*, "read restart variable ", varStr
 #endif
 #ifdef MPP_LAND
-         if(my_id .eq. IO_id) then
-            iret = nf90_get_var(ncid, varid, xtmp)
+         if (.not. hydro_par_rt2d_from(ncid, trim(varStr), var, ix, jx)) then
+            if(my_id .eq. IO_id) then
+               iret = nf90_get_var(ncid, varid, xtmp)
+            endif
+            call decompose_RT_real(xtmp,var,global_rt_nx,global_rt_ny,ix,jx)
          endif
-         call decompose_RT_real(xtmp,var,global_rt_nx,global_rt_ny,ix,jx)
 
          if(allocated(xtmp)) deallocate(xtmp)
 

@@ -3,6 +3,8 @@ add_library(hydro_mpp STATIC
         module_mpp_GWBUCKET.F90
         module_mpp_ReachLS.F90
         mpp_land.F90
+        module_hydro_parallel_io.F90
+        module_hydro_io_timer.F90
         hashtable.F90
 )
 

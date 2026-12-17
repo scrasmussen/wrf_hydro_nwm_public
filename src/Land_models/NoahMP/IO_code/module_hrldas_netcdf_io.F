@@ -8,6 +8,11 @@ module module_hrldas_netcdf_io
   use module_mpp_land, only:mpp_land_bcast_int1, decompose_data_real, mpp_land_bcast_real1, decompose_data_int, &
                   io_id, global_nx, global_ny, my_id, write_io_real, write_io_int, write_io_real3d,decompose_data_real3d, &
                    mpp_land_sync,mpp_land_bcast_char,mpp_land_bcast
+  use module_hydro_parallel_io, only: hydro_par_lsm2d_direct, hydro_par_lsm2d_from, &
+                                      hydro_par_lsm2d_int_from, hydro_par_lsm3d_from, &
+                                      hydro_par_open, hydro_par_close, hydro_par_is_open
+  use module_hydro_io_timer, only: iot_add, iot_add_bytes, iot_now, &
+                                   IOT_GATHER, IOT_PUT, IOT_SYNC
 #endif
 
 #ifdef _PARALLEL_
@@ -34,6 +39,18 @@ module module_hrldas_netcdf_io
   end type inputstruct
 
   character(len=256), private :: restart_filename_remember
+#ifdef MPP_LAND
+  ! ONE parallel handle for the whole LSM restart read. Opening per variable
+  ! meant 62 collective nf90_open_par calls on a 6 GB netCDF-4 file, each
+  ! re-reading its HDF5 metadata; that is the prime suspect for parallel reads
+  ! being 16.6 s SLOWER at 32 ranks. Opened lazily by rst_par_ncid() on the
+  ! first variable, closed by close_restart_par() after the last one.
+  ! VOLATILE: set to -1, then written through hydro_par_open -- the CCE 19 -O2
+  ! pattern that silently kept -1 before (see hydro_par_open).
+  integer, private, save, volatile :: rst_pncid = -1
+  logical, private, save :: rst_par_tried = .false.
+  character(len=256), private, save :: rst_par_file = " "
+#endif
   integer, private :: iswater_remember
   integer, private :: xstartpar_remember
   integer, private, allocatable, dimension(:,:) :: vegtyp_remember
@@ -106,12 +123,23 @@ contains
        integer :: ncid, ierr, varid
 #ifdef MPP_LAND
      if(my_id .eq. io_id) then
+       !! Look the name up on the shared parallel handle when it is open (valid
+       !! on every rank, IO_id included), instead of opening the file again.
+       !! Either way every rank reaches the single broadcast below.
+       if (rst_pncid >= 0) then
+          checkRstV = nf90_inq_varid(rst_pncid, name, varid)
+       else
 #endif
        checkRstV = nf90_open(trim(restart_filename_remember), NF90_NOWRITE, ncid)
        if(checkRstV .eq. 0) then
            checkRstV = nf90_inq_varid(ncid, name, varid)
+           !! was never closed: one leaked handle per restart variable (~90).
+           !! Under parallel HDF5 the leftovers are torn down at exit, AFTER
+           !! MPI_Finalize ("Attempting to use an MPI routine after finalizing").
+           ierr = nf90_close(ncid)
        endif
 #ifdef MPP_LAND
+       endif
      endif
        call mpp_land_bcast_int1(checkRstV)
 #endif
@@ -1316,11 +1344,18 @@ contains
     integer, intent(out), volatile :: ierr
 #ifdef MPP_LAND
     real, volatile :: g_array(global_nx,global_ny)
+    logical :: par_done
 #endif
 
     ierr = 0
 
 #ifdef MPP_LAND
+    !! Every rank already holds a valid ncid here - the callers open the file
+    !! unguarded - so each can read its own tile. Decided collectively, and
+    !! before rank 0 commits to reading a whole global plane below.
+    par_done = hydro_par_lsm2d_direct(ncid, name, array, &
+                                      size(array,1), size(array,2), xstart, ystart)
+
     if(my_id .eq. 0) then
 #endif
     iret = nf90_inq_varid(ncid,  name,  varid)
@@ -1350,7 +1385,13 @@ contains
 !KWM    endif
 
 #ifdef MPP_LAND
+    if (par_done) then
+       !! tile already read; clear iret so the shared error check below does not
+       !! trip on the "units" attribute lookup, which legitimately often fails
+       iret = 0
+    else
     iret = nf90_get_var(ncid, varid, values=g_array, start=(/1,1/), count=(/global_nx,global_ny/))
+    endif
 #else
     iret = nf90_get_var(ncid, varid, values=array, start=(/xstart,ystart/), count=(/xend-xstart+1,yend-ystart+1/))
 #endif
@@ -1379,7 +1420,7 @@ contains
 #ifdef HYDRO_D
     write(6,*) "my_id, xstart,xend, ystart, yend",my_id, xstart,xend, ystart, yend
 #endif
-    call decompose_data_real(g_array,array)
+    if (.not. par_done) call decompose_data_real(g_array,array)
 
 #endif
   end subroutine get_2d_netcdf
@@ -3205,11 +3246,19 @@ contains
     character(len=*), optional,                                   intent(in) :: units
     character(len=*), optional,                                   intent(in) :: description
     integer :: ncid
+    real(8) :: t0
+    t0 = iot_now()
     call write_io_real(array,garray)
+    call iot_add(IOT_GATHER, t0)
     if(my_id .eq. IO_id) then
+         t0 = iot_now()
          call add_to_restart_2d_float(ncid,garray, name, units, description)
+         call iot_add(IOT_PUT, t0)
+         call iot_add_bytes(4.0d0*global_nx*global_ny)
     endif
+    t0 = iot_now()
     call mpp_land_sync()
+    call iot_add(IOT_SYNC, t0)
   end subroutine add_to_restart_2d_float_mpp
 
   subroutine add_to_restart_2d_integer_mpp(ncid,array, name, units, description)
@@ -3220,11 +3269,19 @@ contains
     character(len=*), optional,                                   intent(in) :: units
     character(len=*), optional,                                   intent(in) :: description
     integer :: ncid
+    real(8) :: t0
+    t0 = iot_now()
     call write_io_int(array,garray)
+    call iot_add(IOT_GATHER, t0)
     if(my_id .eq. IO_id) then
+         t0 = iot_now()
          call add_to_restart_2d_integer(ncid,garray, name, units, description)
+         call iot_add(IOT_PUT, t0)
+         call iot_add_bytes(4.0d0*global_nx*global_ny)
     endif
+    t0 = iot_now()
     call mpp_land_sync()
+    call iot_add(IOT_SYNC, t0)
   end subroutine add_to_restart_2d_integer_mpp
 
   subroutine add_to_restart_3d_mpp(ncid,array, name, units, description, layers)
@@ -3238,17 +3295,25 @@ contains
     integer :: ncid
 
     real, allocatable, dimension(:,:,:) :: garray
+    real(8) :: t0
     klevel = size(array,2)
     allocate(garray(global_nx,klevel,global_ny))
 
+       t0 = iot_now()
        call write_io_real3d(array,garray,klevel)
+       call iot_add(IOT_GATHER, t0)
 
     if(my_id .eq. IO_id) then
+         t0 = iot_now()
          call add_to_restart_3d(ncid,garray, name, units, description, layers)
+         call iot_add(IOT_PUT, t0)
+         call iot_add_bytes(4.0d0*global_nx*global_ny*klevel)
     endif
     deallocate(garray)
 
+    t0 = iot_now()
     call mpp_land_sync()
+    call iot_add(IOT_SYNC, t0)
   end subroutine add_to_restart_3d_mpp
 
 
@@ -3426,11 +3491,20 @@ contains
     integer :: rank
     integer :: read_sfcdif
 
+    !! Set on EVERY rank, before the early return below: the parallel restart
+    !! readers open this file themselves instead of going through rank IO_id.
+    !! Taken from rank IO_id by broadcast, NOT from the argument: the caller's
+    !! restart_flnm comes from find_restart_file, which returns early on every
+    !! other rank and leaves it blank there. A blank name made ranks skip the
+    !! collective nf90_open_par that rank IO_id had entered, and the run hung.
+    restart_filename_remember = restart_flnm
+#ifdef MPP_LAND
+    call mpp_land_bcast_char(len(restart_filename_remember), restart_filename_remember)
+#endif
+
 #ifdef MPP_LAND
      if(my_id .ne. IO_id) return
 #endif
-
-    restart_filename_remember = restart_flnm
 
 #ifdef _PARALLEL_
     call MPI_Comm_rank(HYDRO_COMM_WORLD, rank, ierr)
@@ -3508,6 +3582,46 @@ contains
 !-----------------------------------------------------------------------------------------
 !-----------------------------------------------------------------------------------------
 #ifdef MPP_LAND
+!-----------------------------------------------------------------------------------------
+!  The shared parallel handle on the LSM restart file (see rst_pncid).
+!  COLLECTIVE the first time (and whenever the restart file name changes):
+!  every rank reaches it together, because every rank calls get_from_restart
+!  together. Returns -1 when the parallel path is off or the open failed, and
+!  does not retry, so a failed open costs one attempt, not one per variable.
+!-----------------------------------------------------------------------------------------
+  integer function rst_par_ncid()
+    implicit none
+    integer :: newid
+    if (.not. rst_par_tried .or. trim(rst_par_file) /= trim(restart_filename_remember)) then
+       if (rst_pncid >= 0) call close_restart_par()
+       rst_par_tried = .true.
+       rst_par_file  = restart_filename_remember
+       if (hydro_par_open(trim(restart_filename_remember), newid)) then
+          rst_pncid = newid
+       else
+          rst_pncid = -1
+       endif
+    endif
+    rst_par_ncid = rst_pncid
+  end function rst_par_ncid
+
+!-----------------------------------------------------------------------------------------
+!  Close the shared restart handle. Collective when the handle is open (it is
+!  the same on every rank); a no-op otherwise. Call once, after the last
+!  get_from_restart of a restart read.
+!-----------------------------------------------------------------------------------------
+  subroutine close_restart_par()
+    implicit none
+    integer :: id
+    if (rst_pncid >= 0) then
+       id = rst_pncid
+       call hydro_par_close(id)
+    endif
+    rst_pncid     = -1
+    rst_par_tried = .false.
+    rst_par_file  = " "
+  end subroutine close_restart_par
+
   subroutine get_from_restart_2d_float_mpp(parallel_xstart, parallel_xend, subwindow_xstart, ixfull, jxfull, name, array, return_error)
     implicit none
     integer,                            intent(in) :: parallel_xstart
@@ -3519,13 +3633,25 @@ contains
     real,             dimension(parallel_xstart:parallel_xend,jxfull), intent(out) :: array
     real,             dimension(global_nx,global_ny):: garray
     integer,          optional,         intent(out) :: return_error
+    integer :: pncid
+    logical :: par_done
 
+    pncid = rst_par_ncid()          ! collective on the first variable only
     if(checkRstV(name) .ne. 0) return
 
+    par_done = .false.
+    if (pncid >= 0) par_done = hydro_par_lsm2d_from(pncid, name, array, &
+                                                    size(array,1), size(array,2))
+
+    if (par_done) then
+      !! checkRstV above already established the variable is present
+      if (present(return_error)) return_error = 0
+    else
       if(my_id .eq. IO_id) then
           call get_from_restart_2d_float(1, global_nx, 1, global_nx, global_ny, name, garray, return_error)
       endif
       call decompose_data_real(garray,array)
+    endif
   end subroutine get_from_restart_2d_float_mpp
 
   subroutine get_from_restart_2d_integer_mpp(parallel_xstart, parallel_xend, subwindow_xstart, ixfull, jxfull, name, array, return_error)
@@ -3539,13 +3665,24 @@ contains
     integer,             dimension(parallel_xstart:parallel_xend,jxfull), intent(out) :: array
     integer,             dimension(global_nx,global_ny):: garray
     integer,          optional,         intent(out) :: return_error
+    integer :: pncid
+    logical :: par_done
 
+    pncid = rst_par_ncid()          ! collective on the first variable only
     if(checkRstV(name) .ne. 0) return
 
+    par_done = .false.
+    if (pncid >= 0) par_done = hydro_par_lsm2d_int_from(pncid, name, array, &
+                                                        size(array,1), size(array,2))
+
+    if (par_done) then
+      if (present(return_error)) return_error = 0
+    else
       if(my_id .eq. IO_id) then
           call get_from_restart_2d_integer(1, global_nx, 1, global_nx, global_ny, name, garray, return_error)
       endif
       call decompose_data_int(garray,array)
+    endif
   end subroutine get_from_restart_2d_integer_mpp
 
   subroutine get_from_restart_3d_mpp(parallel_xstart, parallel_xend, subwindow_xstart, ixfull, jxfull, name, array, return_error)
@@ -3560,12 +3697,22 @@ contains
     integer,          optional,         intent(out) :: return_error
     integer :: klevel,k
     real, allocatable, dimension(:,:,:) :: garray
+    integer :: pncid
+    logical :: par_done
 
+    pncid = rst_par_ncid()          ! collective on the first variable only
     if(checkRstV(name) .ne. 0) return
 
     klevel = size(array,2)
-    allocate(garray(global_nx,klevel,global_ny))
 
+    par_done = .false.
+    if (pncid >= 0) par_done = hydro_par_lsm3d_from(pncid, name, array, &
+                                                    size(array,1), klevel, size(array,3))
+
+    if (par_done) then
+      if (present(return_error)) return_error = 0
+    else
+      allocate(garray(global_nx,klevel,global_ny))
 
       if(my_id .eq. IO_id) then
           call get_from_restart_3d(1, global_nx, 1, global_nx, global_ny, name, garray, return_error)
@@ -3574,6 +3721,7 @@ contains
          call decompose_data_real(garray(:,k,:),array(:,k,:))
       end do
       deallocate(garray)
+    endif
 
   end subroutine get_from_restart_3d_mpp
 #endif

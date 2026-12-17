@@ -8,7 +8,7 @@ module module_NWM_io
 use module_version, only: get_code_version, get_nwm_version
 use orchestrator_base
 use module_hydro_stop, only: HYDRO_stop
-use iso_fortran_env, only: int64, compiler_version
+use, intrinsic :: iso_fortran_env, only: int64, real64, compiler_version
 
 implicit none
 
@@ -1092,6 +1092,9 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
    use netcdf
 #ifdef MPP_LAND
      use module_mpp_land
+     use module_hydro_io_timer, only: iot_begin, iot_add, iot_add_bytes, iot_now, &
+                                      IOT_LDASOUT, IOT_DEFINE, IOT_INIT, IOT_PACK, IOT_GATHER, &
+                                      IOT_UNUSED, IOT_PUT, IOT_CLOSE
 #endif
    implicit none
 
@@ -1145,6 +1148,8 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
    real*8, allocatable, dimension(:) :: yCoord,xCoord,yCoord2
    real, allocatable, dimension(:,:,:) :: varRealTmp
    character (len=64) :: modelConfigType ! This is character verion (long name) for the io_config_outputs
+   real(real64) :: t0
+   logical :: writeInt ! io_form_outputs 1/2 write the packed ints; otherwise the reals
 
 #ifdef MPP_LAND
    mppFlag = 1
@@ -1382,7 +1387,14 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
    ! call the GetModelConfigType function
    modelConfigType = GetModelConfigType(nlst(1)%io_config_outputs)
 
+   writeInt = (nlst(1)%io_form_outputs .eq. 1) .or. (nlst(1)%io_form_outputs .eq. 2)
+
    if(varInd .eq. 1) then
+#ifdef MPP_LAND
+      ! the matching iot_end is in the driver, after the last variable's call
+      call iot_begin(IOT_LDASOUT)
+      t0 = iot_now()
+#endif
       ! We are on the first variable, we need to create the output file with
       ! attributes first.
       if(myId .eq. 0) then
@@ -1669,6 +1681,9 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
          call nwmCheck(diagFlag,iret,'ERROR: Failure to place data into reference_time variable')
 
       end if ! End if we are on the I/O processor.
+#ifdef MPP_LAND
+      call iot_add(IOT_DEFINE, t0)
+#endif
    endif ! End if we are on the first variable
 
    ! Place data into NetCDF file. This involves a few steps:
@@ -1686,6 +1701,9 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
    ! 6.) Write global integer array into output file.
    if(fileMeta%outFlag(varInd) .eq. 1) then
       ! Output flag on for this variable.
+#ifdef MPP_LAND
+      t0 = iot_now()
+#endif
       ! Allocate memory
       if(myId .eq. 0) then
          allocate(globalOutComp(global_nx,fileMeta%numLev(varInd),global_ny))
@@ -1702,6 +1720,10 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
       allocate(varRealTmp(ixPar,fileMeta%numLev(varInd),jxPar))
       globalOutComp = fileMeta%fillComp(varInd)
       globalOutReal = fileMeta%fillReal(varInd)
+#ifdef MPP_LAND
+      call iot_add(IOT_INIT, t0)
+      t0 = iot_now()
+#endif
 
       varRealTmp = varReal
       ! Reset any missing values that may exist.
@@ -1725,10 +1747,26 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
             localCompTmp = NINT((varRealTmp(:,zTmp,:)-fileMeta%addOffset(varInd))/fileMeta%scaleFactor(varInd))
          endif
 
+#ifdef MPP_LAND
+         ! pack includes resetting the per-level global temporaries to fill
+         call iot_add(IOT_PACK, t0)
+#endif
          if(mppFlag .eq. 1) then
 #ifdef MPP_LAND
+            t0 = iot_now()
             call write_IO_int(localCompTmp,globalCompTmp)
+            if (writeInt) then
+               call iot_add(IOT_GATHER, t0)
+            else
+               call iot_add(IOT_UNUSED, t0)
+            endif
+            t0 = iot_now()
             call write_IO_real(varRealTmp(:,zTmp,:),globalRealTmp)
+            if (writeInt) then
+               call iot_add(IOT_UNUSED, t0)
+            else
+               call iot_add(IOT_GATHER, t0)
+            endif
 #endif
          else
             globalCompTmp = localCompTmp
@@ -1736,14 +1774,24 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
          endif
 
          ! Place output into global array to be written to NetCDF file.
+#ifdef MPP_LAND
+         t0 = iot_now()
+#endif
          if(myId .eq. 0) then
             globalOutComp(:,zTmp,:) = globalCompTmp
             globalOutReal(:,zTmp,:) = globalRealTmp
          endif
+#ifdef MPP_LAND
+         call iot_add(IOT_INIT, t0)
+         t0 = iot_now()
+#endif
       end do
 
       ! Write array out to NetCDF file.
       if(myId .eq. 0) then
+#ifdef MPP_LAND
+         t0 = iot_now()
+#endif
       !   write(*,*) 'trude foo1'
       !   write(*,*) 'variable name : ', fileMeta%varNames(varInd)
       !   write(*,*) 'varind :', varind
@@ -1767,6 +1815,10 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
             endif
          endif
          call nwmCheck(diagFlag,iret,'ERROR: Unable to place data into output variable: '//trim(fileMeta%varNames(varInd)))
+#ifdef MPP_LAND
+         call iot_add(IOT_PUT, t0)
+         call iot_add_bytes(4.0d0*global_nx*global_ny*fileMeta%numLev(varInd))
+#endif
       endif
 
       ! Deallocate memory for this variable.
@@ -1782,9 +1834,15 @@ subroutine output_NoahMP_NWM(outDir,iGrid,output_timestep,itime,startdate,date,i
    if(myId .eq. 0) then
       ! Only close the file if we are finished with the very last variable.
       if(varInd .eq. fileMeta%numVars) then
+#ifdef MPP_LAND
+         t0 = iot_now()
+#endif
          ! Close the output file
          iret = nf90_close(ftnNoahMP)
          call nwmCheck(diagFlag,iret,'ERROR: Unable to close LDASOUT file.')
+#ifdef MPP_LAND
+         call iot_add(IOT_CLOSE, t0)
+#endif
       endif
    endif
 
@@ -1814,6 +1872,9 @@ subroutine output_rt_NWM(domainId,iGrid)
    use netcdf
 #ifdef MPP_LAND
      use module_mpp_land
+     use module_hydro_io_timer, only: iot_begin, iot_end, iot_add, iot_add_bytes, iot_now, &
+                                      IOT_RTOUT, IOT_DEFINE, IOT_INIT, IOT_PACK, IOT_GATHER, &
+                                      IOT_UNUSED, IOT_PUT, IOT_CLOSE
 #endif
    implicit none
 
@@ -1858,6 +1919,8 @@ subroutine output_rt_NWM(domainId,iGrid)
    integer :: numLev ! This will be 4 for soil moisture, and 1 for all other variables.
    character (len=64) :: modelConfigType ! This is character verion (long name) for the io_config_outputs
    real :: scaleFactorReciprocal
+   real(real64) :: t0
+   logical :: writeInt ! io_form_outputs 1/2 write the packed ints; otherwise the reals
 ! Establish macro variables to hlep guide this subroutine.
 #ifdef MPP_LAND
    mppFlag = 1
@@ -1887,6 +1950,12 @@ subroutine output_rt_NWM(domainId,iGrid)
       ! No output requested here. Return to the parent calling program.
       return
    endif
+
+#ifdef MPP_LAND
+   call iot_begin(IOT_RTOUT)
+   t0 = iot_now()
+#endif
+   writeInt = (nlst(1)%io_form_outputs .eq. 1) .or. (nlst(1)%io_form_outputs .eq. 2)
 
    ! Initialize NWM dictionary derived type containing all the necessary metadat
    ! for the output file.
@@ -2218,6 +2287,9 @@ subroutine output_rt_NWM(domainId,iGrid)
       call nwmCheck(diagFlag,iret,'ERROR: Failure to place data into reference_time variable')
 
    endif ! End if statement if on I/O ID
+#ifdef MPP_LAND
+   call iot_add(IOT_DEFINE, t0)
+#endif
 
    ! Loop through each variable, collect local routing grid variables into a
    ! global routing grid and output through the master I/O process.
@@ -2233,6 +2305,9 @@ subroutine output_rt_NWM(domainId,iGrid)
       scaleFactorReciprocal = 1/fileMeta%scaleFactor(iTmp2)
 
       if(fileMeta%outFlag(iTmp2) .eq. 1) then
+#ifdef MPP_LAND
+         t0 = iot_now()
+#endif
          !Allocate memory necessary
          if(myId .eq. 0) then
             allocate(globalOutComp(RT_DOMAIN(domainId)%g_ixrt,numLev,RT_DOMAIN(domainId)%g_jxrt))
@@ -2247,9 +2322,15 @@ subroutine output_rt_NWM(domainId,iGrid)
          ! Initialize arrays to prescribed NDV value.
          globalOutComp = fileMeta%fillComp(iTmp2)
          globalOutReal = fileMeta%fillReal(iTmp2)
+#ifdef MPP_LAND
+         call iot_add(IOT_INIT, t0)
+#endif
 
          ! Loop through the number of levels.
          do zTmp=1,numLev
+#ifdef MPP_LAND
+            t0 = iot_now()
+#endif
             ! Initialize arrays to prescribed NDV value.
             localCompTmp = fileMeta%fillComp(iTmp2)
             localRealTmp = fileMeta%fillReal(iTmp2)
@@ -2299,10 +2380,25 @@ subroutine output_rt_NWM(domainId,iGrid)
             end do
             ! Collect local integer arrays into the global integer grid to be
             ! written out.
+#ifdef MPP_LAND
+            call iot_add(IOT_PACK, t0)
+#endif
             if(mppFlag .eq. 1) then
 #ifdef MPP_LAND
+               t0 = iot_now()
                call write_IO_rt_int(localCompTmp,globalOutComp(:,zTmp,:))
+               if (writeInt) then
+                  call iot_add(IOT_GATHER, t0)
+               else
+                  call iot_add(IOT_UNUSED, t0)
+               endif
+               t0 = iot_now()
                call write_IO_rt_real(localRealTmp,globalOutReal(:,zTmp,:))
+               if (writeInt) then
+                  call iot_add(IOT_UNUSED, t0)
+               else
+                  call iot_add(IOT_GATHER, t0)
+               endif
 #endif
             else
                globalOutComp(:,zTmp,:) = localCompTmp
@@ -2312,6 +2408,9 @@ subroutine output_rt_NWM(domainId,iGrid)
 
          ! Write output to NetCDF file.
          if(myId .eq. 0) then
+#ifdef MPP_LAND
+            t0 = iot_now()
+#endif
             iret = nf90_inq_varid(ftn,trim(fileMeta%varNames(iTmp2)),varId)
             call nwmCheck(diagFlag,iret,'ERROR: Unable to find variable ID for var: '//trim(fileMeta%varNames(iTmp2)))
             if(numLev .eq. 1) then
@@ -2328,6 +2427,10 @@ subroutine output_rt_NWM(domainId,iGrid)
                endif
             endif
             call nwmCheck(diagFlag,iret,'ERROR: Unable to place data into output variable: '//trim(fileMeta%varNames(iTmp2)))
+#ifdef MPP_LAND
+            call iot_add(IOT_PUT, t0)
+            call iot_add_bytes(4.0d0*RT_DOMAIN(domainId)%g_ixrt*RT_DOMAIN(domainId)%g_jxrt*numLev)
+#endif
          endif
 
          ! Deallocate memory for this variable.
@@ -2338,11 +2441,18 @@ subroutine output_rt_NWM(domainId,iGrid)
       endif
    end do
 
+#ifdef MPP_LAND
+   t0 = iot_now()
+#endif
    if(myId .eq. 0) then
       ! Close the output file
       iret = nf90_close(ftn)
       call nwmCheck(diagFlag,iret,'ERROR: Unable to close RT_DOMAIN file.')
    endif
+#ifdef MPP_LAND
+   call iot_add(IOT_CLOSE, t0)
+   call iot_end(IOT_RTOUT)
+#endif
 
 
 end subroutine output_rt_NWM

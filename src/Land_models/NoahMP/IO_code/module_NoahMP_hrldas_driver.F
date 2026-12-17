@@ -11,6 +11,9 @@ module module_NoahMP_hrldas_driver
   use module_mpp_land, only: MPP_LAND_PAR_INI, mpp_land_init, getLocalXY, mpp_land_bcast_char, mpp_land_sync
   use module_mpp_land, only: check_land, node_info, numprocs
   use module_cpl_land, only: cpl_land_init, fatal_error_stop
+  use module_hydro_io_timer, only: iot_begin, iot_end, iot_add, iot_now, &
+                                   IOT_RESTART, IOT_LDASOUT, IOT_DEFINE, IOT_CLOSE
+  use, intrinsic :: iso_fortran_env, only: real64
   !use mpi
 #endif
 #ifdef WRF_HYDRO
@@ -1357,6 +1360,11 @@ module module_NoahMP_hrldas_driver
      call get_from_restart(xstart, xend, xstart, ixfull, jxfull, "RIVERBEDXY" ,RIVERBEDXY )
      call get_from_restart(xstart, xend, xstart, ixfull, jxfull, "EQZWT"      ,EQZWT      )
      call get_from_restart(xstart, xend, xstart, ixfull, jxfull, "PEXPXY"     ,PEXPXY     )
+#ifdef MPP_LAND
+     ! the LSM restart was read through ONE shared parallel handle; release it
+     ! (collective, all ranks). Must follow the LAST get_from_restart above.
+     call close_restart_par()
+#endif
   else  !  rst_bi_in
 #ifdef MPP_LAND
      call mpp_land_bcast_char(19,OLDDATE(1:19))
@@ -2258,6 +2266,11 @@ subroutine  ldas_output(itime, state)
    call output_NoahMP_NWM(trim(noah_lsm%outdir),igrid,noah_lsm%output_timestep,itime,startdate,olddate,ixpar,jxpar,1,FLOW_ICE,IVGTYP,115)
    call output_NoahMP_NWM(trim(noah_lsm%outdir),igrid,noah_lsm%output_timestep,itime,startdate,olddate,ixpar,jxpar,1,FLOW_SNOW,IVGTYP,116)
    end if ! crocus_opt /= 0
+#ifdef MPP_LAND
+   ! closes the bracket output_NoahMP_NWM opened at varInd==1. Must sit OUTSIDE
+   ! the crocus block above, or it never runs with crocus off.
+   call iot_end(IOT_LDASOUT)
+#endif
 #endif /* WRF_HYDRO */
 
 !#ifdef WRF_HYDRO
@@ -2273,11 +2286,18 @@ subroutine lsm_restart(state)
   type(state_type) :: state
   character(len=256):: tmpStr
   integer :: ncid
+#ifdef MPP_LAND
+  real(real64) :: t0
+#endif
 
 #ifdef HYDRO_D
   print*, 'Write restart at '//olddate(1:13)
 #endif
 
+#ifdef MPP_LAND
+  call iot_begin(IOT_RESTART)
+  t0 = iot_now()
+#endif
   call prepare_restart_file (trim(noah_lsm%outdir), version,   igrid,     llanduse,  &
                              olddate,               startdate, ixfull,    jxfull,    &
                              ixpar,                 jxpar,     xstartpar, ystartpar, &
@@ -2297,6 +2317,7 @@ subroutine lsm_restart(state)
      call define_rst_variables(ncid,state)
 #ifdef MPP_LAND
   endif
+  call iot_add(IOT_DEFINE, t0)
 #endif
 
   call add_to_restart(ncid,TSLB      , "SOIL_T", layers="SOIL")
@@ -2384,9 +2405,12 @@ subroutine lsm_restart(state)
   call add_to_restart(ncid,PEXPXY , "PEXPXY"  )
 
 #ifdef MPP_LAND
+  t0 = iot_now()
   if(my_id .eq. io_id) then
      ierr = nf90_close(ncid)
   endif
+  call iot_add(IOT_CLOSE, t0)
+  call iot_end(IOT_RESTART)
 #endif
 
   call finalize_restart_file()
