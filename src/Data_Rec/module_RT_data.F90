@@ -3,8 +3,8 @@ Module module_RT_data
    implicit none
 
    integer, parameter :: max_domain=5
-   ! define Routing data
-   type ( rt_field ), dimension (max_domain) :: RT_DOMAIN
+   ! define Routing data. TARGET: the BMI points into it (src/CPL/BMI_cpl)
+   type ( rt_field ), dimension (max_domain), target :: RT_DOMAIN
    save RT_DOMAIN
    integer :: cur_did
 end module module_RT_data

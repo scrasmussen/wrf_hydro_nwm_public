@@ -1796,15 +1796,24 @@ contains
         if(allocated(soltyp)) deallocate(soltyp)
     end subroutine lsm_input
 
-    subroutine HYDRO_finish()
+    ! Finish the run. By default this finalizes MPI and stops the program, as
+    ! the standalone drivers expect. With stop_program = .false. (the BMI's
+    ! finalize) it returns to the caller instead, and finalizes MPI only if
+    ! WRF-Hydro initialized it: MPI started by the host stays usable.
+    subroutine HYDRO_finish(stop_program)
 #ifdef MPP_LAND
         use module_mpp_land
 #endif
 #ifdef WRF_HYDRO_NUDGING
         use module_stream_nudging,  only: finish_stream_nudging
 #endif
+        logical, intent(in), optional :: stop_program
 
         integer :: ierr
+        logical :: stop_here
+
+        stop_here = .true.
+        if (present(stop_program)) stop_here = stop_program
 
 #ifdef WRF_HYDRO_NUDGING
         call finish_stream_nudging()
@@ -1822,12 +1831,15 @@ contains
         close(78)
 #endif
         call mpp_land_sync()
-        call MPI_Finalize(ierr)
-        stop
+        if (stop_here) then
+           call MPI_Finalize(ierr)
+           stop
+        end if
+        if (mpi_initialized_by_hydro) call MPI_Finalize(ierr)
 #else
 
 #ifndef WRF_HYDRO_NUDGING
-        stop  !!JLM want to time at the top NoahMP level.
+        if (stop_here) stop  !!JLM want to time at the top NoahMP level.
 #endif
 
 #endif

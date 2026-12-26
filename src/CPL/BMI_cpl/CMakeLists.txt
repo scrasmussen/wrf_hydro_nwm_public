@@ -2,6 +2,7 @@ add_library(bmi_interface bmi.f90)
 
 add_library(bmi_wrf_hydro_nwm
   bmi_wrf_hydro_nwm_interface.f90
+  bmi_wrf_hydro_nwm_registry.f90
   bmi_wrf_hydro_nwm.f90)
 
 target_link_libraries(bmi_wrf_hydro_nwm
@@ -29,6 +30,13 @@ add_executable(wrf_hydro_bmi
 
 target_link_libraries(wrf_hydro_bmi
   bmi_wrf_hydro_nwm)
+
+# optional runtime checks and warnings, see BMI_RUNTIME_CHECKS in the top-level
+# CMakeLists.txt
+bmi_show_warnings()
+foreach(bmi_target bmi_interface bmi_wrf_hydro_nwm bmi_wrf_hydro_nwm_bind_c wrf_hydro_bmi)
+  target_compile_options(${bmi_target} PRIVATE ${BMI_RUNTIME_CHECK_FLAGS})
+endforeach()
 
 # setup WRF-Hydro BMI Python driver
 file(CREATE_LINK

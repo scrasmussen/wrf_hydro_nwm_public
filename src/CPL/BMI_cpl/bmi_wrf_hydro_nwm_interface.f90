@@ -1,24 +1,19 @@
 module bmi_wrf_hydro_nwm_mod
   use bmif_2_0
-  use orchestrator_base, only : orchestrator_
   use state_module, only: wrf_hydro_model => state_type
-  use module_NWM_io_dict, only: numLdasVars, ldasMeta
-  use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_f_pointer
   implicit none
 
   logical, parameter :: PROCEED = .true.
-  integer, parameter :: input_item_count = 2
-  integer, parameter :: output_item_count = numLdasVars
-  ! Two way of handeling input/output variable names
-  character(len=BMI_MAX_VAR_NAME), parameter :: input_item_list(input_item_count) = &
-    ["FOO", "BAR"]
-  character(len=BMI_MAX_VAR_NAME), target :: output_item_list(output_item_count)
-  type(ldasMeta) :: ldasOutDict
 
+  ! The variables and grids, and which of them a run has, are in the module
+  ! bmi_wrf_hydro_nwm_registry (bmi_wrf_hydro_nwm_registry.f90).
+
+  ! WRF-Hydro keeps its state in module variables, so a process holds one
+  ! model, whichever instance of this type is used. That state, and whether
+  ! the model is initialized, live in the submodule rather than in the
+  ! instance: initialize declares the instance intent(out), so a refused second
+  ! initialize would otherwise wipe the running model's state.
   type, extends(bmi) :: bmi_wrf_hydro_nwm
-     private
-     type (wrf_hydro_model) :: model
-     type (orchestrator_) :: orchestrator
    contains
      procedure :: get_component_name => wrf_hydro_component_name
      procedure :: get_input_item_count => wrf_hydro_input_item_count
@@ -94,12 +89,10 @@ module bmi_wrf_hydro_nwm_mod
      ! non-BMI procedures
      procedure :: print_model_info
 
-     ! parallel BMI procedures
-     generic :: parallel_initialize => &
-          parallel_initialize_mpi!, &
-          ! parallel_initialize_mpif08
+     ! parallel BMI procedures. parallel_initialize takes a communicator of
+     ! the mpi module: a host that uses mpi_f08 passes comm%MPI_VAL.
+     generic :: parallel_initialize => parallel_initialize_mpi
      procedure :: parallel_initialize_mpi
-     ! procedure :: parallel_initialize_mpif08
      procedure :: get_grid_partition_size
      procedure :: get_grid_partition_range
      procedure :: get_grid_global_node_nr
@@ -534,14 +527,6 @@ module bmi_wrf_hydro_nwm_mod
       integer :: bmi_status
     end function parallel_initialize_mpi
 
-    ! module function parallel_initialize_mpif08(this, comm) &
-    !    result(bmi_status)
-    !   use mpi_f08
-    !   class(bmi_wrf_hydro_nwm), intent(in) :: this
-    !   type(MPI_COMM), intent(in) :: comm
-    !   integer :: bmi_status
-    ! end function parallel_initialize_mpif08
-
     module function get_grid_partition_size(this, grid, size) &
       result(bmi_status)
       class(bmi_wrf_hydro_nwm), intent(in) :: this
@@ -640,10 +625,13 @@ module bmi_wrf_hydro_nwm_mod
       class (bmi_wrf_hydro_nwm), intent(in) :: this
     end subroutine print_model_info
 
-    ! Check the status and update bmi_status if necessary
+    ! For BMI hosts: record the status of a call. bmi_status_out becomes
+    ! BMI_FAILURE if the call failed and is left alone otherwise, so it
+    ! reports whether any call since it was set to BMI_SUCCESS failed. With
+    ! advance = .false., a failure stops the program.
     module subroutine stat_check(bmi_status_in, bmi_status_out, advance)
       integer, intent(in) :: bmi_status_in
-      integer, intent(out) :: bmi_status_out
+      integer, intent(inout) :: bmi_status_out
       logical, intent(in), optional :: advance
     end subroutine stat_check
   end interface
@@ -654,5 +642,7 @@ module bmi_wrf_hydro_nwm_mod
 contains
   function constructor() result(this)
     type(bmi_wrf_hydro_nwm) :: this
+    ! the type has no data components (the state is in the submodule)
+    this = bmi_wrf_hydro_nwm()
   end function constructor
 end module bmi_wrf_hydro_nwm_mod

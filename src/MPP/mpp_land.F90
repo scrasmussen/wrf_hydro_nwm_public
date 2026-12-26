@@ -15,6 +15,10 @@ MODULE MODULE_MPP_LAND
    integer, public :: global_rt_nx, global_rt_ny
    integer, public :: local_rt_nx,local_rt_ny,rt_AGGFACTRT
    integer, public :: numprocs   ! total process, get by MPI initialization.
+   ! .true. once MPP_LAND_INIT has called MPI_Init itself. HYDRO_finish then
+   ! finalizes MPI even when it does not stop the program (BMI finalize); MPI
+   ! that a host started before WRF-Hydro is left for the host to finalize.
+   logical, public :: mpi_initialized_by_hydro = .false.
    integer :: local_startx, local_starty
    integer :: local_startx_rt, local_starty_rt, local_endx_rt, local_endy_rt
 
@@ -137,6 +141,12 @@ contains
       if ( .not. mpi_inited ) then
          call MPI_Init_thread( MPI_THREAD_FUNNELED, provided, ierr )
          if (ierr /= MPI_SUCCESS) call fatal_error_stop("MPI Error: MPI_Init failed")
+         mpi_initialized_by_hydro = .true.
+      endif
+
+      ! Keep a communicator the host has already set (WRF, NUOPC, or the BMI's
+      ! parallel_initialize). Without one, use a copy of MPI_COMM_WORLD.
+      if ( HYDRO_COMM_WORLD == MPI_COMM_NULL ) then
          call MPI_Comm_dup(MPI_COMM_WORLD, HYDRO_COMM_WORLD, ierr)
          if (ierr /= MPI_SUCCESS) call fatal_error_stop("MPI Error: MPI_Comm_dup failed")
       endif

@@ -24,7 +24,9 @@ module module_NoahMP_hrldas_driver
 !#endif
 
 #ifdef WRF_HYDRO
-   REAL,    allocatable, DIMENSION(:,:)   :: infxsrt,sfcheadrt, soldrain, moddrain
+   REAL,    allocatable, DIMENSION(:,:)   :: infxsrt,sfcheadrt
+   ! TARGET: the BMI points into soldrain and moddrain (src/CPL/BMI_cpl)
+   REAL,    allocatable, TARGET, DIMENSION(:,:) :: soldrain, moddrain
    !LRK - Remove HRLDAS_ini_typ for WRF-Hydro
    integer :: forc_typ, snow_assim, HRLDAS_ini_typ
    !integer :: forc_typ, snow_assim
@@ -75,10 +77,11 @@ module module_NoahMP_hrldas_driver
   INTEGER                                 :: crocus_opt
   INTEGER                                 :: act_lev
   REAL                                    ::  DX        ! horizontal grid spacing [m]
-  INTEGER, ALLOCATABLE, DIMENSION(:,:)    ::  IVGTYP    ! vegetation type
-  INTEGER, ALLOCATABLE, DIMENSION(:,:)    ::  ISLTYP    ! soil type
+  ! TARGET: the BMI points into IVGTYP, ISLTYP and GLACT (src/CPL/BMI_cpl)
+  INTEGER, ALLOCATABLE, TARGET, DIMENSION(:,:) ::  IVGTYP    ! vegetation type
+  INTEGER, ALLOCATABLE, TARGET, DIMENSION(:,:) ::  ISLTYP    ! soil type
   INTEGER, ALLOCATABLE, DIMENSION(:,:)    ::  GLACINFO  ! location of  glacier
-  REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  GLACT     ! glacier thickness
+  REAL,    ALLOCATABLE, TARGET, DIMENSION(:,:) ::  GLACT     ! glacier thickness
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  VIS_ICEALB! map of visible ice albedo
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  VEGFRA    ! vegetation fraction []
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  TMN       ! deep soil temperature [K]

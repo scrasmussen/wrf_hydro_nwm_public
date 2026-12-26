@@ -32,6 +32,7 @@ program wrf_hydro_nwm_bmi_driver
   double precision :: mf_end_time, mf_current_time, mf_time_step
   double precision :: current_time, end_time
   double precision :: time_step, time_step_conv
+  double precision :: wrfh_unit_seconds ! seconds per unit of WRF-Hydro's time
   integer :: i, bmi_status
   integer(I4B) :: ngwfpack, ip, nxny, idx1, idx2
 
@@ -72,7 +73,7 @@ program wrf_hydro_nwm_bmi_driver
   ! MPI
   integer :: WRF_HYDRO_COMM, MODFLOW_COMM, comm
   integer :: ierr, rank, np, color
-  logical :: wrf_hydro_rank, modflow_rank
+  logical :: wrf_hydro_rank, modflow_rank, mpi_done
 
   ! "to get working" additions
   integer, allocatable :: nodes_per_face(:)
@@ -125,13 +126,18 @@ program wrf_hydro_nwm_bmi_driver
   call stat_check(modflow%get_time_step(mf_time_step), bmi_status, .false.)
 
   ! coupling loop is driven by WRF-Hydro's clock
-  current_time = wrfh_current_time
-  end_time = wrfh_end_time
-  time_step = wrfh_time_step
+  ! The coupling counts time in hours, as WRF-Hydro's BMI did before it moved
+  ! to seconds: MODFLOW's clock is compared with it below, and time_step_conv
+  ! relates the two time steps. So convert WRF-Hydro's times to hours.
+  ! (Dividing by 3600 keeps whole hours exact.)
+  wrfh_unit_seconds = seconds_per_time_unit(time_unit)
+  current_time = wrfh_current_time * wrfh_unit_seconds / 3600d0
+  end_time = wrfh_end_time * wrfh_unit_seconds / 3600d0
+  time_step = wrfh_time_step * wrfh_unit_seconds / 3600d0
 
   if (rank == 0) then
      print *, "wrf-hydro: start, end, step =", wrfh_current_time, &
-          wrfh_end_time, wrfh_time_step
+          wrfh_end_time, wrfh_time_step, trim(time_unit)
      print *, "modflow: start, step =", mf_current_time, &
           mf_time_step
   end if
@@ -231,6 +237,7 @@ program wrf_hydro_nwm_bmi_driver
      call stat_check(modflow%update(), bmi_status)
      ! update current_time
      call stat_check(wrf_hydro%get_current_time(current_time), bmi_status)
+     current_time = current_time * wrfh_unit_seconds / 3600d0
      call stat_check(modflow%get_current_time(mf_current_time), bmi_status)
      call stat_check(modflow%get_time_step(mf_time_step), bmi_status)
      time_step_conv = time_step / mf_time_step
@@ -291,6 +298,7 @@ program wrf_hydro_nwm_bmi_driver
      do while (current_time < mf_current_time .and. &
           current_time < end_time)
         call stat_check(wrf_hydro%get_current_time(current_time), bmi_status)
+        current_time = current_time * wrfh_unit_seconds / 3600d0
         call stat_check(modflow%get_current_time(mf_current_time), bmi_status)
         time_step_conv = time_step / mf_time_step
         write(msg,*) "[", int(current_time), "/", int(mf_current_time), "]", &
@@ -370,9 +378,13 @@ program wrf_hydro_nwm_bmi_driver
      print *, "--- Model Run Finished ---"
   end if
 
-  call stat_check(modflow%finalize(), bmi_status)
-  ! calls MPI_Finalize and stops, so it must be last
+  ! WRF-Hydro's finalize synchronizes its ranks, so it goes before MODFLOW's,
+  ! which finalizes MPI in a MODFLOW build without PETSc. WRF-Hydro leaves
+  ! MPI running, because this program started it.
   call stat_check(wrf_hydro%finalize(), bmi_status)
+  call stat_check(modflow%finalize(), bmi_status)
+  call MPI_Finalized(mpi_done, ierr)
+  if (.not. mpi_done) call MPI_Finalize(ierr)
 
 contains
 
@@ -388,5 +400,24 @@ contains
        call MPI_Barrier(MPI_COMM_WORLD, ierr)
     end do
   end subroutine print_parallel
+
+  ! Seconds in one unit of WRF-Hydro's time (get_time_units). Stops for a unit
+  ! it does not know.
+  double precision function seconds_per_time_unit(units) result(seconds)
+    character(len=*), intent(in) :: units
+    select case (trim(units))
+    case ("s")
+       seconds = 1d0
+    case ("min")
+       seconds = 60d0
+    case ("h")
+       seconds = 3600d0
+    case ("d")
+       seconds = 86400d0
+    case default
+       print *, "unknown WRF-Hydro time unit: ", trim(units)
+       error stop "unknown WRF-Hydro time unit"
+    end select
+  end function seconds_per_time_unit
 
 end program wrf_hydro_nwm_bmi_driver

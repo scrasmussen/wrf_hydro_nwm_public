@@ -3,6 +3,10 @@
 # Bash script is meant to be used by CMake. It downloads and extracts the
 # Croton, NY testcase to the CMake build Run directory. It then setups up the
 # files so ctest can run wrf_hydro
+#
+# usage: setup_cmake_testcase.sh <testcase> <binary_dir> [--fetch-only]
+#   --fetch-only  only download and extract the testcase; leave the namelists
+#                 and links in the Run directory alone (used by the BMI ctests)
 
 # setup directory variables in script
 # match the input case to valid testcase_dir
@@ -54,6 +58,16 @@ cd ${run_dir}
 if [ ! -d example_case ]
 then
    tar zxf ${test_file_dir}/${croton_tarball}
+fi
+
+if [ "${3:-}" = "--fetch-only" ]
+then
+    if [ ! -d example_case/${testcase_dir} ]
+    then
+        echo "setup_cmake_testcase.sh: ${run_dir}/example_case/${testcase_dir} is missing after download and extraction"
+        exit 1
+    fi
+    exit 0
 fi
 
 # setup testcase

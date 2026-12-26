@@ -215,8 +215,44 @@ if (MODFLOW)
   set(BMI ON)
   add_compile_definitions(WRF_HYDRO_MODFLOW)
 endif()
+
+# Runtime checks (array bounds and shapes, pointer status, tracebacks) and
+# compiler warnings for the BMI layer and the BMI ctests only; the rest of the
+# model is compiled as usual.
+option(BMI_RUNTIME_CHECKS "Compile the BMI layer and BMI tests with runtime checks and warnings" OFF)
+set(BMI_RUNTIME_CHECK_FLAGS "")
+if (BMI_RUNTIME_CHECKS)
+  if (CMAKE_Fortran_COMPILER_ID MATCHES "Intel")
+    # ifx (IntelLLVM) and ifort (Intel)
+    set(BMI_RUNTIME_CHECK_FLAGS -g -traceback "SHELL:-check bounds,pointers,shape"
+        "SHELL:-warn all,nointerfaces,noexternals")
+  elseif (CMAKE_Fortran_COMPILER_ID MATCHES "GNU")
+    set(BMI_RUNTIME_CHECK_FLAGS -g -fbacktrace -fcheck=bounds,do,mem,pointer,recursion -Wall)
+  else()
+    message(WARNING "BMI_RUNTIME_CHECKS: no runtime check flags known for ${CMAKE_Fortran_COMPILER_ID}")
+  endif()
+endif()
+
+# Called by the directories that build BMI targets. The global Fortran flags
+# contain -w, which silences every warning, even with -warn all after it, so
+# with BMI_RUNTIME_CHECKS it is removed for the targets of that directory.
+# Intel compilers get -diag-disable=10121 in its place: the Cray compiler
+# wrappers (Derecho) add their own -march, and ifx would warn on every compile
+# and link that one -march overrides the other.
+macro(bmi_show_warnings)
+  if (BMI_RUNTIME_CHECKS)
+    if (CMAKE_Fortran_COMPILER_ID MATCHES "Intel")
+      set(bmi_instead_of_w " -diag-disable=10121 ")
+    else()
+      set(bmi_instead_of_w " ")
+    endif()
+    string(REGEX REPLACE "(^| )-w( |$)" "${bmi_instead_of_w}" CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS}")
+  endif()
+endmacro()
+
 message(STATUS "Coupling Options")
 message("BMI = " ${BMI} )
+message("BMI_RUNTIME_CHECKS = " ${BMI_RUNTIME_CHECKS} )
 message("MODFLOW = " ${MODFLOW} )
 message("=============================================================")
 

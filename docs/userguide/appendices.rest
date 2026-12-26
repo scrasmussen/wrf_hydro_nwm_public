@@ -3017,7 +3017,7 @@ interface, WRF-Hydro coupled to MODFLOW 6, is described in
 
 .. note:: The BMI implementation is under active development. Not every function
    in the specification is implemented yet, and only a small set of model
-   variables is currently exposed. See :ref:`section-a20.8` for the current
+   variables is currently exposed. See :ref:`section-a20.9` for the current
    gaps.
 
 A20.1. The BMI control flow
@@ -3030,13 +3030,17 @@ calling program never touches the model's internals; it only makes BMI calls:
 - **Model and variable metadata**: ``get_component_name``,
   ``get_input_item_count``, ``get_output_item_count``, ``get_input_var_names``,
   ``get_output_var_names``, ``get_var_type``, ``get_var_units``,
-  ``get_var_itemsize``, ``get_var_nbytes``
+  ``get_var_itemsize``, ``get_var_nbytes``, ``get_var_location``
 - **Time**: ``get_start_time``, ``get_end_time``, ``get_current_time``,
   ``get_time_step``, ``get_time_units``
-- **Grids**: ``get_var_grid``, then ``get_grid_type``, ``get_grid_rank``,
-  ``get_grid_shape``, ``get_grid_size`` for that grid identifier
-- **Data**: ``get_value``, ``set_value``, and the ``*_at_indices`` variants for
-  sparse access
+- **Grids**: ``get_var_grid``, then for that grid identifier
+  ``get_grid_type``, ``get_grid_rank``, ``get_grid_size``,
+  ``get_grid_node_count``, ``get_grid_x`` and ``get_grid_y``; for the land
+  grid also ``get_grid_shape``, ``get_grid_spacing`` and ``get_grid_origin``,
+  and for the channel network ``get_grid_edge_count``, ``get_grid_edge_nodes``
+  and the face functions (:ref:`section-a20.5`)
+- **Data**: ``get_value``, ``set_value``, the ``*_at_indices`` variants for
+  sparse access, and ``get_value_ptr``
 
 Every BMI function returns a status code, ``BMI_SUCCESS`` (0) or ``BMI_FAILURE``
 (1), rather than the requested value; results come back through ``intent(out)``
@@ -3044,15 +3048,15 @@ arguments. The WRF-Hydro module provides a convenience subroutine
 ``stat_check`` that tests a returned status and stops the program on failure,
 which keeps driver code readable.
 
-Two details of WRF-Hydro's time reporting are worth noting up front. First, the
-model reports time as a land surface model **time-step counter**, not a
-calendar date: ``get_start_time`` returns ``1``, ``get_end_time`` returns the
-total number of time steps for the run, and ``get_current_time`` returns the
-current time-step index. Second, the ``config_file`` argument to ``initialize``
-is currently ignored — WRF-Hydro is still configured by the
-:file:`namelist.hrldas` and :file:`hydro.namelist` files in the run directory,
-exactly as for a standalone run (see :ref:`section-a5` and
-:ref:`section-a6`). Drivers conventionally pass a placeholder string.
+Two details are worth noting up front. First, model time is in **seconds since
+the start of the run** (``get_time_units`` returns ``s``): ``get_start_time``
+returns ``0``, ``get_time_step`` the land model time step ``NOAH_TIMESTEP``, and
+``get_end_time`` the length of the run. Second, the ``config_file`` argument to
+``initialize`` names the **run directory**, or a file in it. WRF-Hydro is
+configured by the :file:`namelist.hrldas` and :file:`hydro.namelist` files there,
+exactly as for a standalone run (see :ref:`section-a5` and :ref:`section-a6`),
+and ``initialize`` makes that directory the current directory of the process.
+An empty string means the current directory (:ref:`section-a20.4`).
 
 A20.2.1 MODFLOW Dependencies
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -3207,22 +3211,26 @@ A20.3. Running the example drivers
 The BMI driver needs exactly the same run directory as a standalone simulation:
 domain files, forcing data, parameter tables and the two namelists. Follow the
 walkthrough in :ref:`Appendix A1 <section-a1>` to assemble a run directory, then
-substitute the executable:
+substitute the executable, or give the driver the run directory:
 
 .. code-block:: bash
 
    $ ./wrf_hydro_bmi
+   $ /path/to/wrf_hydro_bmi /path/to/run_directory
 
 The Python driver imports the ``bmi_wrf_hydro_nwm`` package from
-:file:`src/CPL/BMI_cpl` and loads the shared library by a path relative to the
-run directory, so run it from the CMake :file:`Run` directory with the package
-on your ``PYTHONPATH``:
+:file:`src/CPL/BMI_cpl`, which loads the shared library named by the
+``WRF_HYDRO_BMI_LIB`` environment variable. Without it, the package looks for
+:file:`../lib/libbmi_wrf_hydro_nwm_bind_c.so` from the current directory, as in
+the CMake :file:`Run` directory, then for :file:`build/lib` in the source tree
+that holds the package, then on the loader's path. The Python driver also takes
+the run directory as an optional argument:
 
 .. code-block:: bash
 
    $ cd build/Run
    $ export PYTHONPATH=/path/to/wrf_hydro_nwm_public/src/CPL/BMI_cpl:$PYTHONPATH
-   $ ./wrf_hydro_bmi.py
+   $ ./wrf_hydro_bmi.py /path/to/run_directory
 
 The BMI driver is also wired into the test framework as the ``bmi``
 configuration, which runs the Gridded Croton test case through
@@ -3236,6 +3244,8 @@ single command does both:
 
 The same configuration is exercised by the continuous integration workflow, so
 the BMI build is tested on every pull request.
+
+.. _section-a20.4:
 
 A20.4. Driving the model from your own program
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -3255,7 +3265,7 @@ removed for clarity.
      integer :: grid, grid_size
 
      wrf_hydro = wrf_hydro_nwm()                          ! construct
-     call stat_check(wrf_hydro%initialize("no config file"))
+     call stat_check(wrf_hydro%initialize("/path/to/run_directory"))
      call stat_check(wrf_hydro%get_start_time(current_time))
      call stat_check(wrf_hydro%get_end_time(end_time))
 
@@ -3274,8 +3284,9 @@ removed for clarity.
    end program my_driver
 
 ``get_value`` always returns data **flattened** to a rank-1 array, whatever the
-rank of the underlying model variable. Use ``get_grid_shape`` and Fortran's
-``reshape`` (or NumPy's ``reshape``) to recover the two-dimensional layout.
+rank of the underlying model variable. For a variable on the land grid, use
+``get_grid_shape`` and Fortran's ``reshape`` (or NumPy's ``reshape``) to recover
+the two-dimensional layout.
 Note that ``get_grid_shape`` returns the shape in ``ij`` (row-major) order,
 which is the reverse of WRF-Hydro's internal ``xy`` ordering.
 
@@ -3286,7 +3297,7 @@ The same loop in Python, from
 
    import bmi_wrf_hydro_nwm as wrf_hydro
 
-   wrf_hydro.initialize()
+   wrf_hydro.initialize("/path/to/run_directory")
 
    current_time = wrf_hydro.get_start_time()
    end_time = wrf_hydro.get_end_time()
@@ -3296,6 +3307,36 @@ The same loop in Python, from
        current_time = wrf_hydro.get_current_time()
 
    wrf_hydro.finalize()
+
+``initialize`` accepts as ``config_file``:
+
+- the run directory;
+- a file in it, usually :file:`namelist.hrldas`;
+- a file of settings for the BMI, in the run directory, with the namelist group
+  ``&wrf_hydro_bmi``;
+- an empty string, or the old placeholder ``"no config file"``, for the current
+  directory.
+
+The model reads its namelists in the run directory and writes its output files
+there, so ``initialize`` changes the current directory of the whole process to
+it, and leaves it there. The settings group has one setting so far,
+``diag_files``. By default the model's messages go to standard output, which
+the BMI leaves alone; with ``diag_files = .true.`` they go to the files
+:file:`diag_hydro.<rank>`, as in a standalone run:
+
+.. code-block:: fortran
+
+   &wrf_hydro_bmi
+     diag_files = .true.
+   /
+
+``update`` advances the model one land model time step; ``update_until`` takes
+a time that is a whole number of time steps ahead, up to the end time, and
+returns ``BMI_FAILURE`` for any other. A process can hold one WRF-Hydro model,
+because the model keeps its state in module variables: a second ``initialize``,
+or one after ``finalize``, returns ``BMI_FAILURE``. A fatal model error, such as
+a missing input file, still stops the whole process, as it does a standalone
+run.
 
 .. note:: Because the ``bind(c)`` layer receives index arrays as assumed-size
    arrays, the ``*_at_indices`` functions cannot determine their own length. The
@@ -3309,83 +3350,155 @@ The same loop in Python, from
 A20.5. Variables currently exposed
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Each exposed variable is assigned a BMI grid identifier, which is then used for
-all grid queries. The variables currently registered are:
+The variables and their grids are defined in one place, the registry in
+:file:`src/CPL/BMI_cpl/bmi_wrf_hydro_nwm_registry.f90`, and every BMI function
+looks them up there. A run has a variable only if the model allocates it, which
+depends on the configuration: ``GLACT`` only with Crocus, ``streamflow`` only
+with channel routing. ``get_input_var_names`` and ``get_output_var_names`` list
+the variables of the run, so they, like every other function that needs the
+model's state, work only between ``initialize`` and ``finalize``.
 
 .. list-table::
    :header-rows: 1
-   :widths: 14 8 12 26 40
+   :widths: 14 6 10 10 60
 
    * - Variable
      - Grid
-     - Grid type
-     - Type / units
+     - Type
+     - Units
      - Description
    * - ``IVGTYP``
-     - 1
-     - ``uniform_rectilinear``
-     - integer, ``category``
-     - Vegetation type on the land surface grid
+     - 0
+     - integer
+     - ``none``
+     - Input. Land cover category, looked up on every land model step
    * - ``ISLTYP``
-     - 2
-     - ``uniform_rectilinear``
-     - integer, ``category``
-     - Soil type on the land surface grid
-   * - ``soldrain``
-     - 3
-     - ``uniform_rectilinear``
-     - real
-     - Drainage out of the bottom soil layer
-   * - ``GLACT``
-     - 4
-     - ``uniform_rectilinear``
-     - real
-     - Glacier thickness
+     - 0
+     - integer
+     - ``none``
+     - Input. Soil category, looked up on every land model step
    * - ``moddrain``
-     - 5
-     - ``uniform_rectilinear``
+     - 0
      - real
-     - Drainage supplied to the LSM by a coupled groundwater model
-   * - ``qlink1``
-     - 201
-     - ``vector``
-     - real, ``m3/s``
-     - Channel flow at the current time step (metadata only)
-   * - ``qlink2``
-     - 202
-     - ``vector``
-     - real, ``m3/s``
-     - Channel flow at the previous time step (metadata only)
+     - ``m h-1``
+     - Input. Water flux from a coupled groundwater model into the bottom soil
+       layer; negative values count as 0
+   * - ``soldrain``
+     - 0
+     - real
+     - ``mm``
+     - Output. Drainage out of the bottom of the soil column during the last
+       land model step
+   * - ``GLACT``
+     - 0
+     - real
+     - ``m``
+     - Output. Glacier thickness (only with Crocus)
+   * - ``streamflow``
+     - 3
+     - real
+     - ``m3 s-1``
+     - Output. Channel flow, as in the CHRTOUT files
 
-The land surface variables (grids 1–5) are two-dimensional and support
-``get_value``, ``set_value`` and the ``*_at_indices`` variants. The channel
-variables ``qlink1`` and ``qlink2`` are registered for metadata queries
-(``get_var_grid``, ``get_var_type``, ``get_var_units``, ``get_grid_type``,
-``get_grid_size``) but value access and ``get_grid_rank``/``get_grid_shape`` are
-not yet implemented for them.
+``set_value`` and ``set_value_at_indices`` work for inputs, which the next
+``update`` uses. They return ``BMI_FAILURE`` for outputs: ``update`` computes
+those, so a value set before it would never be used. ``get_value``,
+``get_value_at_indices`` and, in Fortran, ``get_value_ptr`` work for every
+variable; ``get_value_ptr`` returns a pointer into the model's own array, valid
+until ``finalize``. Every variable is located on the nodes of its grid
+(``get_var_location`` returns ``node``).
 
-``get_output_var_names`` returns the full LDASOUT output variable dictionary,
-which is considerably longer than the table above. Only the variables listed
-here can actually be read or written; the remainder are advertised names for
-which value access is not yet wired up.
+Grid identifiers are fixed, so the variables on a grid share its identifier:
 
-To expose an additional variable, follow the step-by-step list in
-:file:`src/CPL/BMI_cpl/README.md`: assign the next free grid number in
-``wrf_hydro_var_grid``, then add a matching case in each of the grid, type,
-units and get/set procedures.
+.. list-table::
+   :header-rows: 1
+   :widths: 8 26 18 8 40
+
+   * - Grid
+     - What
+     - Type
+     - Rank
+     - Geometry
+   * - 0
+     - Land surface model grid
+     - ``uniform_rectilinear``
+     - 2
+     - Shape ``[south_north, west_east]``, spacing ``[DY, DX]`` in metres, and
+       origin and node coordinates in projected metres
+   * - 3
+     - Channel network: a node per reach, or per channel cell with gridded
+       channel routing
+     - ``unstructured``
+     - 2
+     - Node coordinates in degrees east and north; an edge from each node to
+       the node downstream; no faces
+
+Identifiers 1, 2, 4 and 5 are reserved for the soil layers, the terrain routing
+grid, lakes and reservoirs, and the groundwater buckets.
+
+The land grid's nodes are the cell centres. ``get_grid_origin`` returns
+``[y, x]`` of the south-west one, and ``get_grid_x`` and ``get_grid_y`` return
+one ascending coordinate per column and per row. The coordinates come from the
+file ``LAND_SPATIAL_META_FLNM`` in :file:`hydro.namelist`, as they do for the
+LDASOUT files, in that file's projection (BMI cannot report a projection).
+Without the file, the spacing is still known, but ``get_grid_origin``,
+``get_grid_x`` and ``get_grid_y`` return ``BMI_FAILURE``.
+
+The channel network's ``get_grid_edge_nodes`` returns, for each edge, the
+0-based identifiers of its upstream and downstream nodes. A node without an
+edge downstream is an outlet; with gridded channel routing, so is a channel
+cell that flows into a lake. With reach routing and lakes, a reach that flows
+into a lake is joined to the lake's outlet reach, as the model routes it.
+
+No grid has a ``z`` coordinate. The shape, spacing and origin apply to the land
+grid, and the edge and face functions to the channel network; elsewhere these
+functions return ``BMI_FAILURE``. Under MPI, each process describes its own
+part of a grid.
+
+``qlink1``, the old name of ``streamflow``, still works for one release and
+prints a warning the first time it is used, but it is not listed. ``qlink2`` has
+been removed: it held no more than ``qlink1``.
+
+To expose another variable, add an entry for it to the registry and a case that
+points at the model array, as described in :file:`src/CPL/BMI_cpl/README.md`.
+
+.. _section-a20.6:
 
 A20.6. Extensions beyond the standard
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 BMI 2.0 does not specify how a parallel model receives its MPI communicator, so
-WRF-Hydro's implementation adds a non-standard ``parallel_initialize`` method
-that must be called before ``initialize`` when running under MPI:
+WRF-Hydro's implementation adds a non-standard ``parallel_initialize`` method.
+WRF-Hydro always runs under MPI. Without ``parallel_initialize`` it runs on a
+copy of ``MPI_COMM_WORLD``, initializing MPI itself if the calling program has
+not, and ``finalize`` then finalizes MPI. A program that runs WRF-Hydro on some
+of its processes, or that keeps using MPI after ``finalize``, initializes MPI
+itself and passes the communicator to ``parallel_initialize`` before
+``initialize``:
 
 .. code-block:: fortran
 
    call MPI_Init(ierr)
    call stat_check(wrf_hydro%parallel_initialize(MPI_COMM_WORLD))
-   call stat_check(wrf_hydro%initialize("no config file"))
+   call stat_check(wrf_hydro%initialize("/path/to/run_directory"))
+
+WRF-Hydro works on its own copy of the communicator, which ``finalize`` frees;
+MPI itself stays initialized for the calling program to finalize. The
+communicator is an ``integer`` of the ``mpi`` module; a program that uses
+``mpi_f08`` passes ``comm%MPI_VAL``.
+
+Under MPI, each process's grids are its own part of the model's grids. The land
+grid is split into blocks of whole cells, each cell on one process, and each
+block's coordinates tell where it lies in the whole grid. With gridded channel
+routing a process also has the channel cells of its halo, a routing cell wide
+along the sides it shares with another process; those nodes are on two
+processes, with the same values. With reach routing each reach is on one
+process, and the edges from a reach to a reach on another process are missing.
+The partition functions of the parallel extension to BMI, such as
+``get_grid_partition_range`` and ``get_grid_global_node_nr``, are not
+supported, since no specification defines them: they return ``BMI_FAILURE``
+and fill their outputs with ``-1``. ``get_grid_partition_size`` returns
+``get_grid_size``.
 
 .. _section-a20.7:
 
@@ -3440,7 +3553,8 @@ The driver is also where the two models' differing conventions are reconciled:
 row order is reversed between the two grids, MODFLOW reports volumetric fluxes
 while WRF-Hydro expects depths, and the two models advance on different time
 steps, so WRF-Hydro is sub-cycled until it catches up with MODFLOW's current
-time. This is the normal division of labor in a BMI coupling — the models
+time. The driver counts time in hours, and converts WRF-Hydro's times, which
+``get_time_units`` gives in seconds. This is the normal division of labor in a BMI coupling — the models
 expose data, the driver does the translation.
 
 Building this coupling requires more than a WRF-Hydro build: MODFLOW 6 (6.6 or
@@ -3458,16 +3572,17 @@ configure WRF-Hydro with ``-DMODFLOW=1``:
    $ cmake .. -DMODFLOW=1
    $ make -j 4
 
-This produces two executables in :file:`build/Run`: ``modflow_hello_world``, a
-minimal connectivity check, and ``wrf_hydro-modflow-driver``, the coupled
-driver. For a parallel run, the serial MODFLOW domain must first be decomposed
-with the supplied helper script, which writes the decomposed domain to
-:file:`split_domain_${np}np`:
+This produces two coupled drivers in :file:`build/bin`: ``wrfhydro_modflow``
+for serial runs, which the build also copies to :file:`build/Run`, and
+``wrfhydro_modflow_parallel`` for parallel runs. For a parallel run, the serial
+MODFLOW domain must first be decomposed with the supplied helper script, which
+writes the decomposed domain to :file:`split_domain_${np}np`:
 
 .. code-block:: bash
 
+   $ cp [WRF-Hydro build directory]/bin/wrfhydro_modflow_parallel .
    $ ./create_modflow_domain_decomposition.py -np 4
-   $ mpiexec -np 4 ./wrf_hydro-modflow-driver
+   $ mpiexec -np 4 ./wrfhydro_modflow_parallel
 
 :file:`src/CPL/MODFLOW_cpl/README.md` is the authoritative reference for this
 build, including tested compiler and library versions, module lists for NCAR's
@@ -3488,25 +3603,27 @@ A20.8. Jupyter Notebooks
 
 
 
+.. _section-a20.9:
+
 A20.9. Current limitations
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Users should be aware of the following gaps in the current implementation:
 
-- Only the variables listed in :ref:`section-a20.5` are exposed;
-  ``get_output_var_names`` advertises many more.
-- ``get_var_type`` and ``get_var_units`` do not yet have entries for
-  ``soldrain`` and ``moddrain``, and return ``BMI_FAILURE`` for them even though
-  ``get_value`` and ``set_value`` work. ``GLACT`` has no units defined.
-- ``get_value_ptr`` is not implemented. WRF-Hydro's internal state variables are
-  not declared as Fortran ``target``\ s, so a pointer to model memory cannot be
-  handed out; use ``get_value``, which returns a copy.
-- The grid geometry functions (``get_grid_spacing``, ``get_grid_origin``,
-  ``get_grid_x``/``y``/``z``, the node/edge/face counts and connectivity
-  functions) and ``get_var_location`` are stubs that return ``BMI_FAILURE``.
-- The ``config_file`` argument to ``initialize`` is ignored; configuration comes
-  from the namelists in the run directory.
-- Model time is reported as a time-step index rather than a calendar time.
-- In the Python bindings, ``get_input_var_names`` and ``get_output_var_names``
-  are incomplete, and value access has been exercised primarily for integer
-  variables.
+- Only the variables listed in :ref:`section-a20.5` are exposed.
+- ``get_value_ptr`` works in Fortran only: the C binding returns
+  ``BMI_FAILURE`` for it. Use ``get_value``, which returns a copy.
+- The C binding returns ``BMI_FAILURE`` for the grid functions that fill an
+  array (``get_grid_spacing``, ``get_grid_origin``, ``get_grid_x``/``y``/``z``
+  and the connectivity functions); the node, edge and face counts work.
+- A process can hold one WRF-Hydro model, and fatal model errors stop the
+  process (:ref:`section-a20.4`).
+- The partition functions of the parallel extension are not supported
+  (:ref:`section-a20.6`).
+- The Python package does not have ``get_var_location``, ``get_value_ptr`` or
+  the grid geometry functions yet.
+- Built with the Intel compilers, a run through the Python package does not
+  reproduce a standalone run bit for bit: the results differ in the last digits
+  from the first hour on, and by a few tenths of a percent in some land surface
+  fluxes after a day. Runs through the Fortran BMI reproduce standalone runs
+  exactly.

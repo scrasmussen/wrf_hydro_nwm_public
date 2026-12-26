@@ -28,6 +28,7 @@ program wrf_hydro_nwm_bmi_driver
   character(len=BMI_MAX_VAR_NAME) :: mf_time_unit
   double precision :: end_time, current_time, mf_current_time
   double precision :: time_step, mf_time_step, time_step_conv
+  double precision :: wrfh_unit_seconds ! seconds per unit of WRF-Hydro's time
   integer :: i, bmi_status
   integer(I4B) :: ngwfpack, iterm, ip, nxny, idx1, idx2
 
@@ -65,6 +66,7 @@ program wrf_hydro_nwm_bmi_driver
 
   wrf_hydro = wrf_hydro_nwm()
   modflow = modflow6()
+  bmi_status = BMI_SUCCESS
   call stat_check(wrf_hydro%get_component_name(model_name), bmi_status)
   call stat_check(modflow%get_component_name(mf_model_name), bmi_status)
 
@@ -80,6 +82,14 @@ program wrf_hydro_nwm_bmi_driver
   call stat_check(wrf_hydro%get_time_step(time_step), bmi_status)
   call stat_check(modflow%get_time_step(mf_time_step), bmi_status)
   call stat_check(wrf_hydro%get_time_units(time_unit), bmi_status)
+  ! The coupling counts time in hours, as WRF-Hydro's BMI did before it moved
+  ! to seconds: MODFLOW's clock is compared with it below, and time_step_conv
+  ! relates the two time steps. So convert WRF-Hydro's times to hours.
+  ! (Dividing by 3600 keeps whole hours exact.)
+  wrfh_unit_seconds = seconds_per_time_unit(time_unit)
+  current_time = current_time * wrfh_unit_seconds / 3600d0
+  end_time = end_time * wrfh_unit_seconds / 3600d0
+  time_step = time_step * wrfh_unit_seconds / 3600d0
   ! call stat_check(wrf_hydro%get_start_time(mf_current_time), bmi_status)
   call stat_check(modflow%get_start_time(mf_current_time), bmi_status)
   ! call stat_check(modflow%get_time_units(mf_time_unit), bmi_status) ! hardcoded, need to update
@@ -180,6 +190,7 @@ program wrf_hydro_nwm_bmi_driver
     call stat_check(modflow%update(), bmi_status)
     ! update current_time
     call stat_check(wrf_hydro%get_current_time(current_time), bmi_status)
+    current_time = current_time * wrfh_unit_seconds / 3600d0
     call stat_check(modflow%get_current_time(mf_current_time), bmi_status)
     call stat_check(modflow%get_time_step(mf_time_step), bmi_status)
     time_step_conv = time_step / mf_time_step
@@ -231,6 +242,7 @@ program wrf_hydro_nwm_bmi_driver
     do while (current_time < mf_current_time .and. &
           current_time < end_time)
         call stat_check(wrf_hydro%get_current_time(current_time), bmi_status)
+        current_time = current_time * wrfh_unit_seconds / 3600d0
         call stat_check(modflow%get_current_time(mf_current_time), bmi_status)
         time_step_conv = time_step / mf_time_step
         print *, "[", int(current_time), "/", int(mf_current_time), "]", &
@@ -305,5 +317,26 @@ program wrf_hydro_nwm_bmi_driver
   call stat_check(modflow%finalize(), bmi_status)
   call stat_check(wrf_hydro%finalize(), bmi_status)
   print *, "--- FIN ---"
+
+contains
+
+  ! Seconds in one unit of WRF-Hydro's time (get_time_units). Stops for a unit
+  ! it does not know.
+  double precision function seconds_per_time_unit(units) result(seconds)
+    character(len=*), intent(in) :: units
+    select case (trim(units))
+    case ("s")
+       seconds = 1d0
+    case ("min")
+       seconds = 60d0
+    case ("h")
+       seconds = 3600d0
+    case ("d")
+       seconds = 86400d0
+    case default
+       print *, "unknown WRF-Hydro time unit: ", trim(units)
+       error stop "unknown WRF-Hydro time unit"
+    end select
+  end function seconds_per_time_unit
 
 end program wrf_hydro_nwm_bmi_driver

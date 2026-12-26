@@ -1,21 +1,22 @@
 module bmi_wrf_hydro_nwm_bind_c_mod
   ! use bmif_2_0
-  use bmi_wrf_hydro_nwm_mod, only: bmi_wrf_hydro_nwm, input_item_count, &
-       output_item_count
-  use orchestrator_base, only : orchestrator_
-  use state_module, only: wrf_hydro_model => state_type
+  use bmi_wrf_hydro_nwm_mod, only: bmi_wrf_hydro_nwm
   use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_f_pointer, c_int, &
        c_double, c_char, c_null_char
   implicit none
 
+  ! Strings: names passed in are read up to their NUL. A string returned is
+  ! NUL-terminated, and the caller's buffer must hold BMI_MAX_*_NAME bytes.
+  ! get_input_var_names and get_output_var_names return one name in each
+  ! BMI_MAX_VAR_NAME bytes of the buffer, which holds item_count such slots.
   integer(c_int), parameter :: BMI_MAX_COMPONENT_NAME = 2048
   integer(c_int), parameter :: BMI_MAX_VAR_NAME = 2048
   integer(c_int), parameter :: BMI_MAX_TYPE_NAME = 2048
   integer(c_int), parameter :: BMI_MAX_UNITS_NAME = 2048
+  integer(c_int), parameter :: BMI_MAX_LOCATION_NAME = 2048
 
   integer(c_int), parameter :: BMI_FAILURE = 1
   integer(c_int), parameter :: BMI_SUCCESS = 0
-  character(256) :: name = ""
 
   type (bmi_wrf_hydro_nwm) :: wrf_hydro
 
@@ -374,7 +375,7 @@ module bmi_wrf_hydro_nwm_bind_c_mod
 
     ! Get the x-coordinates of the nodes of a computational grid.
     module function wrf_hydro_grid_x_c(grid, x) result(bmi_status) &
-      bind(c, name="get_grix_x")
+      bind(c, name="get_grid_x")
       integer(c_int), intent(in) :: grid
       real(c_double), dimension(:), intent(out) :: x
       integer(c_int) :: bmi_status

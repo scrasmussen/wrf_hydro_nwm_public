@@ -1,412 +1,62 @@
 submodule (bmi_wrf_hydro_nwm_mod) bmi_wrf_hydro_nwm_smod
+  ! The variables and grids, with their metadata, are in the registry
+  ! (bmi_wrf_hydro_nwm_registry.f90). The functions here look them up there.
+  use bmi_wrf_hydro_nwm_registry
+  use, intrinsic :: iso_c_binding, only: c_char, c_int, c_size_t, c_ptr, c_null_char, &
+       c_associated
   implicit none
-  integer, parameter :: STUB_I = -1
-  integer, dimension(1), parameter :: STUB_1D_I = [-1]
-  double precision, parameter :: STUB_D = -1.0
-  double precision, dimension(1), parameter :: STUB_1D_D = [-1.0]
-  character(len=11), parameter :: STUB_C = "STUB RESULT"
 
-  interface set_var_at_indices
-     module procedure :: set_2d_var_at_indices_int
-     module procedure :: set_3d_var_at_indices_int
-     module procedure :: set_2d_var_at_indices_float
-     module procedure :: set_3d_var_at_indices_float
-     module procedure :: set_2d_var_at_indices_double
-     module procedure :: set_3d_var_at_indices_double
-  end interface set_var_at_indices
+  ! The land model's own state (snow, and the step counters). See the note on
+  ! bmi_wrf_hydro_nwm in the parent module for why it is not in the instance.
+  type(wrf_hydro_model) :: model
 
-  interface index_to_multidim
-     module procedure :: index_to_multidim_2d
-     module procedure :: index_to_multidim_3d
-  end interface index_to_multidim
+  ! Where the model is in its life. Calls that need the model's state fail
+  ! before initialize and after finalize, and initialize works only once:
+  ! WRF-Hydro cannot be initialized a second time in the same process.
+  integer, parameter :: MODEL_NEW = 0, MODEL_INITIALIZED = 1, MODEL_FINALIZED = 2
+  integer :: model_state = MODEL_NEW
+
+  ! The types of grid that some grid functions are for
+  character(len=24), parameter :: STRUCTURED_TYPES(3) = [character(len=24) :: &
+       "uniform_rectilinear", "rectilinear", "structured_quadrilateral"]
+  character(len=24), parameter :: UNIFORM_TYPES(1) = [character(len=24) :: "uniform_rectilinear"]
+  character(len=24), parameter :: UNSTRUCTURED_TYPES(1) = [character(len=24) :: "unstructured"]
+
+  ! The BMI's own settings, from a namelist group &wrf_hydro_bmi in the file
+  ! that config_file names (see enter_run_directory)
+  type :: bmi_settings
+     ! write the model's messages to the files diag_hydro.<rank>, as
+     ! standalone runs do, instead of to the host's standard output
+     logical :: diag_files = .false.
+  end type bmi_settings
+
+  ! The value of open_unit_status (module_HRLDAS_HYDRO) with which
+  ! open_print_mpp takes unit 6 as already open, and leaves it alone
+  integer, parameter :: UNIT_6_ALREADY_OPEN = 999
+
+  ! The longest path of a run directory that initialize can return to
+  integer, parameter :: MAX_PATH = 4096
+
+  ! POSIX chdir and getcwd, to go to the run directory
+  interface
+     function c_chdir(path) result(status) bind(c, name="chdir")
+       import :: c_char, c_int
+       character(kind=c_char), intent(in) :: path(*)
+       integer(c_int) :: status
+     end function c_chdir
+     function c_getcwd(buffer, size) result(path) bind(c, name="getcwd")
+       import :: c_char, c_size_t, c_ptr
+       character(kind=c_char), intent(out) :: buffer(*)
+       integer(c_size_t), value :: size
+       type(c_ptr) :: path
+     end function c_getcwd
+  end interface
+
 contains
 
-  ! --- BMI Function Implementation ---
-
-  ! Get the grid identifier for the given variable.
-  module procedure wrf_hydro_var_grid
-    bmi_status = BMI_SUCCESS
-    ! Note: since Fortran array indexing starts at 1 as the default, that
-    !       behavior is replicated here
-    select case(trim(name))
-    case("IVGTYP")
-       grid = 1
-    case("ISLTYP")
-       grid = 2
-    case("soldrain")
-       grid = 3
-    case("GLACT")
-       grid = 4
-    case("moddrain")
-       grid = 5
-    case("qlink1")
-       grid = 201
-    case("qlink2")
-       grid = 202
-    case default
-       grid = -1
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: variable ", trim(name), " not found in wrf_hydro_var_grid"
-    end select
-  end procedure ! wrf_hydro_var_grid
-
-  ! this function is need so that there isn't an object clash between the
-  ! variable rank and the intrinsic function rank
-  function get_grid_rank(grid) result(var_rank)
-    use module_NoahMP_hrldas_driver, only : IVGTYP, ISLTYP, soldrain, moddrain, GLACT
-    integer, intent(in) :: grid
-    integer :: var_rank
-    select case(grid)
-    case(1) ! IVGTYP
-       var_rank = rank(IVGTYP)
-    case(2) ! ISLTYP
-       var_rank = rank(ISLTYP)
-    case(3) ! soldrain
-       var_rank = rank(soldrain)
-    case(4) ! GLACT
-       var_rank = rank(GLACT)
-    case(5) ! moddrain
-       var_rank = rank(moddrain)
-    case default
-       var_rank = -1
-       print *, "WARNING: variable ", grid, " not found in get_grid_rank, rank set to -1"
-    end select
-  end function get_grid_rank
-
-  ! this function is need so that there isn't an object clash between the
-  ! variable shape and the intrinsic function shape
-  function get_grid_shape(grid) result(grid_shape)
-    use module_NoahMP_hrldas_driver, only : IVGTYP, ISLTYP, soldrain, moddrain, GLACT
-    integer, intent(in) :: grid
-    integer, dimension(:), allocatable :: grid_shape
-    select case(grid)
-    case(1) ! IVGTYP
-       grid_shape = shape(IVGTYP)
-    case(2) ! ISLTYP
-       grid_shape = shape(ISLTYP)
-    case(3) ! soldrain
-       grid_shape = shape(soldrain)
-    case(4) ! GLACT
-       grid_shape = shape(GLACT)
-    case(5) ! moddrain
-       grid_shape = shape(moddrain)
-    case default
-       grid_shape = [0]
-       print *, "WARNING: grid", grid, " was not found in get_grid_shape"
-    end select
-  end function get_grid_shape
-
-  ! this function is need so that there isn't an object clash between the
-  ! variable size and the intrinsic function size
-  function get_var_size(grid) result(var_size)
-    use module_NoahMP_hrldas_driver, only : IVGTYP, ISLTYP, soldrain, moddrain, GLACT
-    use module_RT_data, only : RT_DOMAIN
-    integer, intent(in) :: grid
-    integer :: var_size
-    select case(grid)
-    case(1) ! IVGTYP
-       var_size = size(IVGTYP)
-    case(2) ! ISLTYP
-       var_size = size(ISLTYP)
-    case(3) ! soldrain
-       var_size = size(soldrain)
-    case(4) ! GLACT
-       var_size = size(GLACT)
-    case(5) ! moddrain
-       var_size = size(moddrain)
-    case(201) ! qlink1
-       var_size = size(RT_DOMAIN(1)%qlink(:,1))
-    case(202) ! qlink2
-       var_size = size(RT_DOMAIN(1)%qlink(:,2))
-    case default
-       var_size = 0
-       print *, "WARNING: variable ", grid, " not found in get_var_size"
-    end select
-  end function get_var_size
-
-  ! Get the grid type as a string.
-  module procedure wrf_hydro_grid_type
-    bmi_status = BMI_SUCCESS
-    ! options are:
-    !   - "logical"
-    !   - "scalar"
-    !   - "points"
-    !   - "vector"
-    !   - "unstructured"
-    !   - "structured_quadrilateral"
-    !   - "rectilinear"
-    !   - "uniform_rectilinear"
-
-    select case(grid)
-    case(1) ! IVGTYP
-       type = "uniform_rectilinear"
-    case(2) ! ISLTYP
-       type = "uniform_rectilinear"
-    case(3) ! soldrain
-       type = "uniform_rectilinear"
-    case(4) ! GLACT
-       type = "uniform_rectilinear"
-    case(5) ! moddrain
-       type = "uniform_rectilinear"
-    case(201) ! qlink1
-       type = "vector"
-    case(202) ! qlink2
-       type = "vector"
-    case default
-       type = ""
-       print *, "WARNING: variable ", grid, " not found in wrf_hydro_grid_type"
-       bmi_status = BMI_FAILURE
-    end select
-  end procedure ! wrf_hydro_grid_type
-
-  ! Set new values for an integer model variable.
-  module procedure wrf_hydro_set_int
-    use module_NoahMP_hrldas_driver, only : IVGTYP, ISLTYP
-    bmi_status = BMI_SUCCESS
-    select case(name)
-    case("IVGTYP")
-       IVGTYP = reshape(src, shape(IVGTYP))
-    case("ISLTYP")
-       ISLTYP = reshape(src, shape(ISLTYP))
-    case default
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: ", trim(name), " data not found wrf_hydro_set_int"
-    end select
-  end procedure ! wrf_hydro_set_int
-
-  ! Set new values for a real model variable.
-  module procedure wrf_hydro_set_float
-    use module_NoahMP_hrldas_driver, only : soldrain, moddrain, GLACT
-    bmi_status = BMI_SUCCESS
-    select case(name)
-    case("soldrain")
-       soldrain = reshape(src, shape(soldrain))
-    case("moddrain")
-       moddrain = reshape(src, shape(moddrain))
-    case("GLACT")
-       GLACT = reshape(src, shape(GLACT))
-    case default
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_set_float"
-    end select
-  end procedure ! wrf_hydro_set_float
-
-  ! Set new values for a double model variable.
-  module procedure wrf_hydro_set_double
-    bmi_status = BMI_SUCCESS
-    select case(name)
-    case default
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_set_double"
-    end select
-  end procedure ! wrf_hydro_set_double
-
-  ! Get a copy of values (flattened!) of the given integer variable.
-  module procedure wrf_hydro_get_int
-    use module_NoahMP_hrldas_driver, only : IVGTYP, ISLTYP
-    integer :: res, grid, size
-    integer, allocatable ::  var_data(:)
-    bmi_status = BMI_SUCCESS
-    res = this%get_var_grid(name, grid)
-    select case(grid)
-    case(1) ! IVGTYP
-       ! if (allocated(dest)) then
-       !    var_data = pack(IVGTYP, .true.)
-       ! else
-       !    stop error "dest is not allocated"
-       ! end if
-       ! var_data
-       dest = pack(IVGTYP, .true.)
-    case(2) ! ISLTYP
-       var_data = pack(ISLTYP, .true.)
-       dest = var_data
-    case default
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_get_int"
-       bmi_status = BMI_FAILURE
-    end select
-  end procedure ! wrf_hydro_get_int
-
-  ! Get a copy of values (flattened!) of the given real variable.
-  module procedure wrf_hydro_get_float
-    use module_NoahMP_hrldas_driver, only : soldrain, moddrain, GLACT
-    integer :: res, grid, size
-    real, allocatable ::  var_data(:)
-    bmi_status = BMI_SUCCESS
-    res = this%get_var_grid(name, grid)
-    select case(grid)
-    case(3) ! soldrain
-       dest = pack(soldrain, .true.)
-    case(4) ! GLACT
-       dest = pack(GLACT, .true.)
-    case(5) ! moddrain
-       dest = pack(moddrain, .true.)
-    case default
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_get_float"
-    end select
-  end procedure ! wrf_hydro_get_float
-
-  ! Get a copy of values (flattened!) of the given double variable.
-  module procedure wrf_hydro_get_double
-    integer :: res, grid, size
-    double precision, allocatable ::  var_data(:)
-    bmi_status = BMI_SUCCESS
-    res = this%get_var_grid(name, grid)
-    select case(grid)
-    ! case(X) ! future_var
-    !    dest = pack(future_var, .true.)
-    case default
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_get_double"
-    end select
-  end procedure ! wrf_hydro_get_double
-
-  ! Set integer values at particular (one-dimensional) indices.
-  module procedure wrf_hydro_set_at_indices_int
-    use module_NoahMP_hrldas_driver, only : IVGTYP, ISLTYP
-    integer, allocatable :: var_shape(:)
-    bmi_status = BMI_SUCCESS
-    select case(name)
-    case("IVGTYP")
-       call set_var_at_indices(IVGTYP, inds, src)
-    case("ISLTYP")
-       var_shape = shape(ISLTYP)
-       ! ISLTYP =
-    case default
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_set_at_indices_int"
-    end select
-  end procedure ! wrf_hydro_set_at_indices_int
-
-  ! Set real values at particular (one-dimensional) indices.
-  module procedure wrf_hydro_set_at_indices_float
-    use module_NoahMP_hrldas_driver, only : soldrain, moddrain, GLACT
-    real, allocatable :: var_shape(:)
-    bmi_status = BMI_SUCCESS
-    select case(name)
-    case("soldrain")
-       call set_var_at_indices(soldrain, inds, src)
-    case("moddrain")
-       call set_var_at_indices(moddrain, inds, src)
-    case("GLACT")
-       call set_var_at_indices(GLACT, inds, src)
-    case default
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_set_at_indices_float"
-    end select
-  end procedure ! wrf_hydro_set_at_indices_float
-
-  ! Set double values at particular (one-dimensional) indices.
-  module procedure wrf_hydro_set_at_indices_double
-    use module_NoahMP_hrldas_driver, only : GLACT
-    double precision, allocatable :: var_shape(:)
-    bmi_status = BMI_SUCCESS
-    select case(name)
-    ! case("future_var")
-    !    call set_var_at_indices(future_var, inds, src)
-    case default
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_set_at_indices_double"
-    end select
-  end procedure ! wrf_hydro_set_at_indices_double
-
-  ! Get integer values at particular (one-dimensional) indices.
-  module procedure wrf_hydro_get_at_indices_int
-    use module_NoahMP_hrldas_driver, only : IVGTYP, ISLTYP
-    integer, allocatable ::  pack_data(:), ind_data(:)
-    integer :: n, i
-    logical :: unpack
-    unpack = .true.
-    bmi_status = BMI_SUCCESS
-
-    ! TODO: packing is easy but inefficient way of doing this
-    print *, "WARNING: PACKING IS INEFFICIENT"
-    select case(name)
-    case("IVGTYP")
-       pack_data = pack(IVGTYP, .true.)
-    case("ISLTYP")
-       pack_data = pack(ISLTYP, .true.)
-    case default
-       unpack = .false.
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_get_at_indices_int"
-    end select
-
-    ! if data found, unpack data
-    if (unpack .eqv. .true.) then
-       n = size(inds)
-       allocate(ind_data(n))
-       do i=1,n
-          ind_data(i) = pack_data(inds(i))
-       end do
-       dest = ind_data
-    end if
-  end procedure ! wrf_hydro_get_at_indices_int
-
-  ! Get real values at particular (one-dimensional) indices.
-  module procedure wrf_hydro_get_at_indices_float
-    use module_NoahMP_hrldas_driver, only : soldrain, moddrain, GLACT
-    real, allocatable ::  pack_data(:), ind_data(:)
-    integer :: n, i
-    logical :: unpack
-    unpack = .true.
-    bmi_status = BMI_SUCCESS
-
-    ! TODO: packing is easy but inefficient way of doing this
-    print *, "WARNING: PACKING IS INEFFICIENT"
-    select case(name)
-    case("soldrain")
-       pack_data = pack(soldrain, .true.)
-    case("moddrain")
-       pack_data = pack(moddrain, .true.)
-    case("GLACT")
-       pack_data = pack(GLACT, .true.)
-    case default
-       unpack = .false.
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_get_at_indices_float"
-    end select
-
-    ! if data found, unpack data
-    if (unpack .eqv. .true.) then
-       n = size(inds)
-       allocate(ind_data(n))
-       do i=1,n
-          ind_data(i) = pack_data(inds(i))
-       end do
-       dest = ind_data
-    end if
-  end procedure ! wrf_hydro_get_at_indices_float
-
-  ! Get double values at particular (one-dimensional) indices.
-  module procedure wrf_hydro_get_at_indices_double
-    double precision, allocatable ::  pack_data(:), ind_data(:)
-    integer :: n, i
-    logical :: unpack
-    unpack = .true.
-    bmi_status = BMI_SUCCESS
-
-    ! TODO: packing is easy but inefficient way of doing this
-    print *, "WARNING: PACKING IS INEFFICIENT"
-    select case(name)
-    ! case("future_var")
-    !    pack_data = pack(future_var, .true.)
-    case default
-       unpack = .false.
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: ", trim(name), " data not found in wrf_hydro_get_at_indices_double"
-    end select
-
-    ! if data found, unpack data
-    if (unpack .eqv. .true.) then
-       n = size(inds)
-       allocate(ind_data(n))
-       do i=1,n
-          ind_data(i) = pack_data(inds(i))
-       end do
-       dest = ind_data
-    end if
-  end procedure ! wrf_hydro_get_at_indices_double
-
-  ! --------------------------------------------------------------------
+  ! ------------------------------------------------------------------
+  ! Model control
+  ! ------------------------------------------------------------------
 
   ! Get the name of the model.
   module procedure wrf_hydro_component_name
@@ -418,538 +68,928 @@ contains
     bmi_status = BMI_SUCCESS
   end procedure ! wrf_hydro_component_name
 
-  ! Perform startup tasks for the model.
+  ! Perform startup tasks for the model. config_file names the run directory,
+  ! and can give the BMI's own settings: see enter_run_directory.
   module procedure wrf_hydro_initialize
     use orchestrator_base, only : orchestrator
     use module_noahmp_hrldas_driver, only : land_driver_ini
-    use module_NWM_io_dict, only : initLdasDict
+    use module_hrldas_HYDRO, only : open_unit_status
+    use config_base, only : noah_lsm
     integer :: end_time
-    double precision :: start_time
-    integer :: procID, diagFlag
-    bmi_status = BMI_SUCCESS
+    type(bmi_settings) :: settings
+    if (model_state /= MODEL_NEW) then
+       call warn("WRF-Hydro can be initialized only once in a process")
+       bmi_status = BMI_FAILURE
+       return
+    end if
+    bmi_status = enter_run_directory(config_file, settings)
+    if (bmi_status /= BMI_SUCCESS) return
+    ! The model writes its messages to unit 6, and standalone runs connect
+    ! unit 6 to the file diag_hydro.<rank> (open_print_mpp). Under the BMI
+    ! unit 6 is the host's standard output: leave it there (F25), unless the
+    ! settings ask for the files.
+    if (.not. settings%diag_files) open_unit_status = UNIT_6_ALREADY_OPEN
     call orchestrator%init()
-    this%orchestrator = orchestrator
-    call land_driver_ini(end_time, this%model)
+    call land_driver_ini(end_time, model)
 
-    ! initialize time step values
-    call stat_check(this%get_start_time(start_time), bmi_status, PROCEED)
-    this%model%itimestep = int(start_time)
-    this%model%ntime = end_time
-    this%model%timestep = 1
+    ! the clock: NTIME land model steps of NOAH_TIMESTEP seconds
+    model%itimestep = 0
+    model%ntime = end_time
+    model%timestep = noah_lsm%noah_timestep
+    model_state = MODEL_INITIALIZED
 
-    procID = 1
-    ! TODO: this is done twice, inefficient, save ldasOutDict first time
-    call initLdasDict(ldasOutDict,procID,diagFlag)
+    ! the variables and grids this configuration has
+    call build_registry()
+    bmi_status = BMI_SUCCESS
   end procedure ! wrf_hydro_initialize
 
   ! Advance the model one time step.
   module procedure wrf_hydro_update
     use module_noahmp_hrldas_driver, only: land_driver_exe
-    double precision :: current_time, time_step
-    bmi_status = BMI_SUCCESS
-    call stat_check(this%get_current_time(current_time), bmi_status, PROCEED)
-    call stat_check(this%get_time_step(time_step), bmi_status, PROCEED)
-    ! current_time counts completed steps, land_driver_exe takes the 1-based
+    bmi_status = check_initialized("wrf_hydro_update")
+    if (bmi_status /= BMI_SUCCESS) return
+    ! the run stops at its end time: there is no forcing for further steps
+    if (model%itimestep >= model%ntime) then
+       call warn("wrf_hydro_update: the model is already at its end time")
+       bmi_status = BMI_FAILURE
+       return
+    end if
+    ! itimestep counts completed steps, land_driver_exe takes the 1-based
     ! index of the step being run (ITIME = 1..NTIME in main_hrldas_driver)
-    call land_driver_exe(int(current_time + time_step), this%model)
-    this%model%itimestep = this%model%itimestep + int(time_step)
+    call land_driver_exe(model%itimestep + 1, model)
+    model%itimestep = model%itimestep + 1
   end procedure ! wrf_hydro_update
+
+  ! Advance the model until the given time.
+  module procedure wrf_hydro_update_until
+    double precision :: current_time, time_step, end_time
+    integer :: n_steps, i
+    bmi_status = this%get_current_time(current_time)
+    if (bmi_status == BMI_SUCCESS) bmi_status = this%get_time_step(time_step)
+    if (bmi_status == BMI_SUCCESS) bmi_status = this%get_end_time(end_time)
+    if (bmi_status /= BMI_SUCCESS) return
+    ! The model moves in whole steps and stops at its end time. Refuse any
+    ! other target, before moving. (Written so that a NaN is refused too.)
+    if (.not. (time >= current_time .and. time <= end_time)) then
+       call warn("wrf_hydro_update_until: time " // str(time) // " is not between the current time " // &
+            str(current_time) // " and the end time " // str(end_time))
+       bmi_status = BMI_FAILURE
+       return
+    end if
+    n_steps = nint((time - current_time) / time_step)
+    if (abs(current_time + n_steps * time_step - time) > 1d-9 * max(1d0, abs(time))) then
+       call warn("wrf_hydro_update_until: time " // str(time) // " is not a whole number of steps of " // &
+            str(time_step) // " from the current time " // str(current_time))
+       bmi_status = BMI_FAILURE
+       return
+    end if
+    do i = 1, n_steps
+       bmi_status = this%update()
+       if (bmi_status /= BMI_SUCCESS) return
+    end do
+  end procedure ! wrf_hydro_update_until
 
   ! Perform teardown tasks for the model.
   module procedure wrf_hydro_finalize
     use module_hydro_drv, only : hydro_finish
-    call hydro_finish()
-    bmi_status = BMI_SUCCESS
+    use module_cpl_land, only : HYDRO_COMM_WORLD
+    use mpi
+    logical :: mpi_done
+    integer :: ierr
+    bmi_status = check_initialized("wrf_hydro_finalize")
+    if (bmi_status /= BMI_SUCCESS) return
+    ! returns here, and finalizes MPI only if WRF-Hydro initialized it
+    call hydro_finish(stop_program=.false.)
+    ! WRF-Hydro's communicator is its own copy (parallel_initialize, or
+    ! MPP_LAND_INIT): release it if MPI goes on for the host
+    call MPI_Finalized(mpi_done, ierr)
+    if (.not. mpi_done .and. HYDRO_COMM_WORLD /= MPI_COMM_NULL) call MPI_Comm_free(HYDRO_COMM_WORLD, ierr)
+    model_state = MODEL_FINALIZED
   end procedure ! wrf_hydro_finalize
 
-  ! Advance the model until the given time.
-  module procedure wrf_hydro_update_until
-    double precision :: current_time
+  ! ------------------------------------------------------------------
+  ! Time
+  ! ------------------------------------------------------------------
+
+  ! Start time of the model.
+  module procedure wrf_hydro_start_time
+    bmi_status = check_initialized("wrf_hydro_start_time")
+    if (bmi_status /= BMI_SUCCESS) return
+    time = 0.0
+  end procedure ! wrf_hydro_start_time
+
+  ! End time of the model: NTIME steps after the start.
+  module procedure wrf_hydro_end_time
+    bmi_status = check_initialized("wrf_hydro_end_time")
+    if (bmi_status /= BMI_SUCCESS) return
+    time = dble(model%ntime) * dble(model%timestep)
+  end procedure ! wrf_hydro_end_time
+
+  ! Time step of the model: the land model's, NOAH_TIMESTEP of
+  ! namelist.hrldas.
+  module procedure wrf_hydro_time_step
+    bmi_status = check_initialized("wrf_hydro_time_step")
+    if (bmi_status /= BMI_SUCCESS) return
+    time_step = dble(model%timestep)
+  end procedure ! wrf_hydro_time_step
+
+  ! Time units of the model: seconds since the start of the run (D1).
+  module procedure wrf_hydro_time_units
+    units = "s"
     bmi_status = BMI_SUCCESS
-    call stat_check(this%get_current_time(current_time), bmi_status, PROCEED)
-    do while (current_time < time)
-       call stat_check(this%update(), bmi_status, PROCEED)
-       call stat_check(this%get_current_time(current_time), bmi_status, PROCEED)
-    end do
-  end procedure ! wrf_hydro_update_until
+  end procedure ! wrf_hydro_time_units
+
+  ! Current time of the model: the steps taken so far.
+  module procedure wrf_hydro_current_time
+    bmi_status = check_initialized("wrf_hydro_current_time")
+    if (bmi_status /= BMI_SUCCESS) return
+    time = dble(model%itimestep) * dble(model%timestep)
+  end procedure ! wrf_hydro_current_time
+
+  ! ------------------------------------------------------------------
+  ! Variable lists and metadata, from the registry
+  ! ------------------------------------------------------------------
 
   ! Count a model's input variables.
   module procedure wrf_hydro_input_item_count
-    count = input_item_count
-    bmi_status = BMI_SUCCESS
+    count = -1
+    bmi_status = check_initialized("get_input_item_count")
+    if (bmi_status == BMI_SUCCESS) count = size(input_names)
   end procedure ! wrf_hydro_input_item_count
 
   ! Count a model's output variables.
   module procedure wrf_hydro_output_item_count
-    count = output_item_count
-    bmi_status = BMI_SUCCESS
+    count = -1
+    bmi_status = check_initialized("get_output_item_count")
+    if (bmi_status == BMI_SUCCESS) count = size(output_names)
   end procedure ! wrf_hydro_output_item_count
-
-  !---------------------------------------------------------------------
-  ! Should update how this is handeled in main_hrldas_driver
-  !---------------------------------------------------------------------
-  ! Start time of the model.
-  module procedure wrf_hydro_start_time
-    time = 0.0
-    bmi_status = BMI_SUCCESS
-  end procedure ! wrf_hydro_start_time
-
-  ! End time of the model.
-  module procedure wrf_hydro_end_time
-    time = dble(this%model%ntime)
-    bmi_status = BMI_SUCCESS
-  end procedure ! wrf_hydro_end_time
-
-  ! Time step of the model.
-  module procedure wrf_hydro_time_step
-    time_step = dble(this%model%timestep)
-    bmi_status = BMI_SUCCESS
-  end procedure ! wrf_hydro_time_step
-
-  ! Time units of the model.
-  module procedure wrf_hydro_time_units
-    units = "h"
-    bmi_status = BMI_SUCCESS
-  end procedure ! wrf_hydro_time_units
-
-  ! Current time of the model.
-  module procedure wrf_hydro_current_time
-    time = dble(this%model%itimestep)
-    bmi_status = BMI_SUCCESS
-  end procedure ! wrf_hydro_current_time
-
-  ! Get size of the given variable, in bytes.
-  module procedure wrf_hydro_var_nbytes
-    integer :: res, grid, var_size, var_rank, i
-    integer :: item_size, grid_size
-    bmi_status = BMI_SUCCESS
-    res = this%get_var_grid(name, grid)
-    res = this%get_var_itemsize(name, item_size)
-    res = this%get_grid_size(grid, grid_size)
-    nbytes = item_size * grid_size
-    if (nbytes == 0) bmi_status = BMI_FAILURE
-  end procedure ! wrf_hydro_var_nbytes
-
-  ! Get number of dimensions of the computational grid.
-  module procedure wrf_hydro_grid_rank
-    bmi_status = BMI_SUCCESS
-    rank = get_grid_rank(grid)
-    if (rank == -1) bmi_status = BMI_FAILURE
-  end procedure ! wrf_hydro_grid_rank
-
-  ! Get the dimensions of the computational grid.
-  module procedure wrf_hydro_grid_shape
-    bmi_status = BMI_SUCCESS
-    shape = get_grid_shape(grid)
-    ! convert from 'xy' indexing to 'ij' indexing using cshift
-    shape = cshift(shape, 1)
-    if (size(shape) == 3) then
-       shape(1:2) = cshift(shape(1:2), 1)
-    end if
-    if (shape(1) == 0) bmi_status = BMI_FAILURE
-  end procedure ! wrf_hydro_grid_shape
-
-  ! Get the data type of the given variable as a string.
-  module procedure wrf_hydro_var_type
-    integer :: grid, res
-    character(BMI_MAX_TYPE_NAME) :: var_type
-    res = this%get_var_grid(name, grid)
-    ! options are:
-    !   - "integer"
-    !   - "real"
-    !   - "double precision"
-    !   - "logical"
-    select case(grid)
-    case(1) ! IVGTYP
-       type = "integer"
-    case(2) ! ISLTYP
-       type = "integer"
-    case(4) ! GLACT
-       type = "real"
-    case(201) ! qlink1
-       type = "real"
-    case(202) ! qlink1
-       type = "real"
-    case default
-       type = "error"
-       print *, "WARNING: variable ", trim(name), " of grid", grid, " not found in wrf_hydro_var_type"
-       bmi_status = BMI_FAILURE
-    end select
-    bmi_status = BMI_SUCCESS
-  end procedure ! wrf_hydro_var_type
-
-  ! Get the total number of elements in the computational grid.
-  module procedure wrf_hydro_grid_size
-    bmi_status = BMI_SUCCESS
-    size = get_var_size(grid)
-    if (size == 0) bmi_status = BMI_FAILURE
-  end procedure ! wrf_hydro_grid_size
-
-  !---------------------------------------------------------------------
-  ! Implemented but should be improved
-  !---------------------------------------------------------------------
 
   ! List a model's input variables.
   module procedure wrf_hydro_input_var_names
-    integer :: i
-    allocate(names(input_item_count))
-    do i = 1,input_item_count
-       names(i) = input_item_list(i)
-    end do
-    bmi_status = BMI_SUCCESS
+    names => null()
+    bmi_status = check_initialized("get_input_var_names")
+    if (bmi_status == BMI_SUCCESS) names => input_names
   end procedure ! wrf_hydro_input_var_names
 
-  ! TODO: the following implementations are first takes for ldas, how do we add
-  !       the other parts of the model?
   ! List a model's output variables.
   module procedure wrf_hydro_output_var_names
-    allocate(names(output_item_count))
-    names = ldasOutDict%varNames
-    bmi_status = BMI_SUCCESS
+    names => null()
+    bmi_status = check_initialized("get_output_var_names")
+    if (bmi_status == BMI_SUCCESS) names => output_names
   end procedure ! wrf_hydro_output_var_names
 
+  ! Get the grid identifier for the given variable.
+  module procedure wrf_hydro_var_grid
+    integer :: i
+    grid = -1
+    bmi_status = lookup(name, "get_var_grid", i)
+    if (bmi_status == BMI_SUCCESS) grid = VARIABLES(i)%grid
+  end procedure ! wrf_hydro_var_grid
+
+  ! Get the data type of the given variable as a string.
+  module procedure wrf_hydro_var_type
+    integer :: i
+    bmi_status = lookup(name, "get_var_type", i)
+    if (bmi_status == BMI_SUCCESS) type = TYPE_NAMES(VARIABLES(i)%type)
+  end procedure ! wrf_hydro_var_type
+
+  ! Get the units of the given variable, as UDUNITS writes them.
   module procedure wrf_hydro_var_units
-    bmi_status = BMI_SUCCESS
-    select case(name)
-    case("IVGTYP")
-       units = "category"
-    case("ISLTYP")
-       units = "category"
-    case("GLACT")
-       units = "error"
-    case("qlink1")
-       units = "m3/s"
-    case("qlink2")
-       units = "m3/s"
-    case default
-       units = "error"
-       bmi_status = BMI_FAILURE
-       print *, "WARNING: variable ", trim(name), " not found in wrf_hydro_var_units"
-    end select
+    integer :: i
+    bmi_status = lookup(name, "get_var_units", i)
+    if (bmi_status == BMI_SUCCESS) units = VARIABLES(i)%units
   end procedure ! wrf_hydro_var_units
 
-  !---------------------------------------------------------------------
-  ! STUBS: Section consists of stubs to allow building and testing.
-  !        Move above when implemented.
-  !---------------------------------------------------------------------
-  ! Get a reference to the given integer variable.
+  ! Describe where a variable is located: node, edge, or face.
+  module procedure wrf_hydro_var_location
+    integer :: i
+    bmi_status = lookup(name, "get_var_location", i)
+    if (bmi_status == BMI_SUCCESS) location = VARIABLES(i)%location
+  end procedure ! wrf_hydro_var_location
+
+  ! Get memory use per array element, in bytes.
+  module procedure wrf_hydro_var_itemsize
+    integer :: i
+    size = -1
+    bmi_status = lookup(name, "get_var_itemsize", i)
+    if (bmi_status == BMI_SUCCESS) size = item_size(VARIABLES(i)%type)
+  end procedure ! wrf_hydro_var_itemsize
+
+  ! Get size of the given variable, in bytes.
+  module procedure wrf_hydro_var_nbytes
+    integer :: i
+    nbytes = -1
+    bmi_status = lookup(name, "get_var_nbytes", i)
+    if (bmi_status == BMI_SUCCESS) &
+         nbytes = item_size(VARIABLES(i)%type) * grids(VARIABLES(i)%grid)%n_nodes
+  end procedure ! wrf_hydro_var_nbytes
+
+  ! ------------------------------------------------------------------
+  ! Getting and setting values, through a view of the model array
+  ! ------------------------------------------------------------------
+
+  ! Get a copy of values (flattened!) of the given integer variable.
+  module procedure wrf_hydro_get_int
+    type(var_view) :: view
+    bmi_status = get_view(name, TYPE_INTEGER, "get_value", .false., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_size(name, size(dest), size(view%ip))
+    if (bmi_status == BMI_SUCCESS) dest = view%ip
+  end procedure ! wrf_hydro_get_int
+
+  ! Get a copy of values (flattened!) of the given real variable.
+  module procedure wrf_hydro_get_float
+    type(var_view) :: view
+    bmi_status = get_view(name, TYPE_REAL, "get_value", .false., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_size(name, size(dest), size(view%rp))
+    if (bmi_status == BMI_SUCCESS) dest = view%rp
+  end procedure ! wrf_hydro_get_float
+
+  ! Get a copy of values (flattened!) of the given double variable.
+  module procedure wrf_hydro_get_double
+    type(var_view) :: view
+    bmi_status = get_view(name, TYPE_DOUBLE, "get_value", .false., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_size(name, size(dest), size(view%dp))
+    if (bmi_status == BMI_SUCCESS) dest = view%dp
+  end procedure ! wrf_hydro_get_double
+
+  ! Set new values for an integer model variable.
+  module procedure wrf_hydro_set_int
+    type(var_view) :: view
+    bmi_status = get_view(name, TYPE_INTEGER, "set_value", .true., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_size(name, size(src), size(view%ip))
+    if (bmi_status == BMI_SUCCESS) view%ip = src
+  end procedure ! wrf_hydro_set_int
+
+  ! Set new values for a real model variable.
+  module procedure wrf_hydro_set_float
+    type(var_view) :: view
+    bmi_status = get_view(name, TYPE_REAL, "set_value", .true., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_size(name, size(src), size(view%rp))
+    if (bmi_status == BMI_SUCCESS) view%rp = src
+  end procedure ! wrf_hydro_set_float
+
+  ! Set new values for a double model variable.
+  module procedure wrf_hydro_set_double
+    type(var_view) :: view
+    bmi_status = get_view(name, TYPE_DOUBLE, "set_value", .true., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_size(name, size(src), size(view%dp))
+    if (bmi_status == BMI_SUCCESS) view%dp = src
+  end procedure ! wrf_hydro_set_double
+
+  ! Get integer values at particular (one-dimensional) indices.
+  module procedure wrf_hydro_get_at_indices_int
+    type(var_view) :: view
+    bmi_status = get_view(name, TYPE_INTEGER, "get_value_at_indices", .false., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_indices(name, inds, size(dest), size(view%ip))
+    if (bmi_status == BMI_SUCCESS) dest = view%ip(inds)
+  end procedure ! wrf_hydro_get_at_indices_int
+
+  ! Get real values at particular (one-dimensional) indices.
+  module procedure wrf_hydro_get_at_indices_float
+    type(var_view) :: view
+    bmi_status = get_view(name, TYPE_REAL, "get_value_at_indices", .false., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_indices(name, inds, size(dest), size(view%rp))
+    if (bmi_status == BMI_SUCCESS) dest = view%rp(inds)
+  end procedure ! wrf_hydro_get_at_indices_float
+
+  ! Get double values at particular (one-dimensional) indices.
+  module procedure wrf_hydro_get_at_indices_double
+    type(var_view) :: view
+    bmi_status = get_view(name, TYPE_DOUBLE, "get_value_at_indices", .false., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_indices(name, inds, size(dest), size(view%dp))
+    if (bmi_status == BMI_SUCCESS) dest = view%dp(inds)
+  end procedure ! wrf_hydro_get_at_indices_double
+
+  ! Set integer values at particular (one-dimensional) indices. The values
+  ! are stored in order, so a repeated index keeps the last value.
+  module procedure wrf_hydro_set_at_indices_int
+    type(var_view) :: view
+    integer :: k
+    bmi_status = get_view(name, TYPE_INTEGER, "set_value_at_indices", .true., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_indices(name, inds, size(src), size(view%ip))
+    if (bmi_status /= BMI_SUCCESS) return
+    do k = 1, size(inds)
+       view%ip(inds(k)) = src(k)
+    end do
+  end procedure ! wrf_hydro_set_at_indices_int
+
+  ! Set real values at particular (one-dimensional) indices.
+  module procedure wrf_hydro_set_at_indices_float
+    type(var_view) :: view
+    integer :: k
+    bmi_status = get_view(name, TYPE_REAL, "set_value_at_indices", .true., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_indices(name, inds, size(src), size(view%rp))
+    if (bmi_status /= BMI_SUCCESS) return
+    do k = 1, size(inds)
+       view%rp(inds(k)) = src(k)
+    end do
+  end procedure ! wrf_hydro_set_at_indices_float
+
+  ! Set double values at particular (one-dimensional) indices.
+  module procedure wrf_hydro_set_at_indices_double
+    type(var_view) :: view
+    integer :: k
+    bmi_status = get_view(name, TYPE_DOUBLE, "set_value_at_indices", .true., view)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_indices(name, inds, size(src), size(view%dp))
+    if (bmi_status /= BMI_SUCCESS) return
+    do k = 1, size(inds)
+       view%dp(inds(k)) = src(k)
+    end do
+  end procedure ! wrf_hydro_set_at_indices_double
+
+  ! Get a reference to the given integer variable: a rank-1 pointer into the
+  ! model's array, valid until finalize.
   module procedure wrf_hydro_get_ptr_int
-    dest_ptr => NULL()
-    bmi_status = BMI_FAILURE
+    type(var_view) :: view
+    dest_ptr => null()
+    bmi_status = get_view(name, TYPE_INTEGER, "get_value_ptr", .false., view)
+    if (bmi_status == BMI_SUCCESS) dest_ptr => view%ip
   end procedure ! wrf_hydro_get_ptr_int
 
-    ! Get a reference to the given real variable.
+  ! Get a reference to the given real variable.
   module procedure wrf_hydro_get_ptr_float
-    ! use module_NoahMP_hrldas_driver, only : IVGTYP, ISLTYP
-    ! type (c_ptr) :: src
-    ! WRF-Hydro internal variables are not targets and currently cannot
-    ! support this function
-    dest_ptr => NULL()
-    bmi_status = BMI_FAILURE
-    ! select case(name)
-    ! case("IVGTYP")
-    !    src = c_loc(IVGTYP) ! VARIABLE TO A TARGET
-    !    call c_f_pointer(src, dest_ptr, [n_elements])
-    ! case("ISLTYP")
-    ! case default
-    !    dest_ptr => NULL()
-    !    bmi_status = BMI_FAILURE
-    !    print *, "WARNING: variable ptr ", trim(name), " not found"
-    ! end select
+    type(var_view) :: view
+    dest_ptr => null()
+    bmi_status = get_view(name, TYPE_REAL, "get_value_ptr", .false., view)
+    if (bmi_status == BMI_SUCCESS) dest_ptr => view%rp
   end procedure ! wrf_hydro_get_ptr_float
 
   ! Get a reference to the given double variable.
   module procedure wrf_hydro_get_ptr_double
-    dest_ptr => NULL()
-    bmi_status = BMI_FAILURE
+    type(var_view) :: view
+    dest_ptr => null()
+    bmi_status = get_view(name, TYPE_DOUBLE, "get_value_ptr", .false., view)
+    if (bmi_status == BMI_SUCCESS) dest_ptr => view%dp
   end procedure ! wrf_hydro_get_ptr_double
 
-  ! Describe where a variable is located: node, edge, or face.
-  module procedure wrf_hydro_var_location
-    location = STUB_C
-    bmi_status = BMI_FAILURE
-  end procedure ! wrf_hydro_var_locatio
+  ! ------------------------------------------------------------------
+  ! Grids, from the registry
+  !
+  ! The land grid (0) is uniform_rectilinear: shape, spacing and origin,
+  ! with x and y as ascending axes. The channel network (3) is unstructured:
+  ! nodes with x and y (longitude and latitude), edges, and no faces. A
+  ! function that does not apply to a grid's type fails. A function that
+  ! fails fills its output with -1, except get_grid_shape, get_grid_x and
+  ! get_grid_y, whose allocatable outputs stay deallocated.
+  ! ------------------------------------------------------------------
 
-  ! Get distance between nodes of the computational grid.
+  ! Get the grid type as a string.
+  module procedure wrf_hydro_grid_type
+    bmi_status = check_grid(grid, "get_grid_type")
+    if (bmi_status == BMI_SUCCESS) type = grids(grid)%type
+  end procedure ! wrf_hydro_grid_type
+
+  ! Get number of dimensions of the computational grid.
+  module procedure wrf_hydro_grid_rank
+    rank = -1
+    bmi_status = check_grid(grid, "get_grid_rank")
+    if (bmi_status == BMI_SUCCESS) rank = grids(grid)%rank
+  end procedure ! wrf_hydro_grid_rank
+
+  ! Get the dimensions of the computational grid, slowest-varying first
+  ! ([south_north, west_east] for the land grid).
+  module procedure wrf_hydro_grid_shape
+    bmi_status = check_grid_type(grid, "get_grid_shape", STRUCTURED_TYPES)
+    if (bmi_status == BMI_SUCCESS) shape = grids(grid)%shape(1:grids(grid)%rank)
+  end procedure ! wrf_hydro_grid_shape
+
+  ! Get the total number of elements in the computational grid.
+  module procedure wrf_hydro_grid_size
+    size = -1
+    bmi_status = check_grid(grid, "get_grid_size")
+    if (bmi_status == BMI_SUCCESS) size = grids(grid)%n_nodes
+  end procedure ! wrf_hydro_grid_size
+
+  ! Get distance between nodes of the computational grid: [dy, dx] in
+  ! metres for the land grid.
   module procedure wrf_hydro_grid_spacing
-    spacing = STUB_1D_D
-    bmi_status = BMI_FAILURE
+    bmi_status = check_grid_type(grid, "get_grid_spacing", UNIFORM_TYPES)
+    if (bmi_status == BMI_SUCCESS) &
+         bmi_status = check_length("get_grid_spacing", grid, size(spacing), grids(grid)%rank)
+    if (bmi_status == BMI_SUCCESS) then
+       spacing = grids(grid)%spacing(1:grids(grid)%rank)
+    else
+       spacing = -1.d0
+    end if
   end procedure ! wrf_hydro_grid_spacing
 
-  ! Get coordinates of the origin of the computational grid.
+  ! Get coordinates of the origin of the computational grid: [y, x] of the
+  ! first node, the centre of the south-west cell of the land grid.
   module procedure wrf_hydro_grid_origin
-    origin = STUB_D
-    bmi_status = BMI_FAILURE
+    bmi_status = check_grid_type(grid, "get_grid_origin", UNIFORM_TYPES)
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_coordinates(grid, "get_grid_origin")
+    if (bmi_status == BMI_SUCCESS) &
+         bmi_status = check_length("get_grid_origin", grid, size(origin), grids(grid)%rank)
+    if (bmi_status == BMI_SUCCESS) then
+       origin = [grids(grid)%y(1), grids(grid)%x(1)]
+    else
+       origin = -1.d0
+    end if
   end procedure ! wrf_hydro_grid_origin
 
-  ! Get the x-coordinates of the nodes of a computational grid.
+  ! Get the x-coordinates of the nodes of a computational grid: projected
+  ! metres, one per column, for the land grid; degrees east, one per node,
+  ! for the channel network.
   module procedure wrf_hydro_grid_x
-    x = STUB_1D_D
-    bmi_status = BMI_FAILURE
+    bmi_status = check_grid(grid, "get_grid_x")
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_coordinates(grid, "get_grid_x")
+    if (bmi_status == BMI_SUCCESS) x = grids(grid)%x
   end procedure ! wrf_hydro_grid_x
 
-  ! Get the y-coordinates of the nodes of a computational grid.
+  ! Get the y-coordinates of the nodes of a computational grid: projected
+  ! metres, one per row, for the land grid; degrees north, one per node, for
+  ! the channel network.
   module procedure wrf_hydro_grid_y
-    y = STUB_1D_D
-    bmi_status = BMI_FAILURE
+    bmi_status = check_grid(grid, "get_grid_y")
+    if (bmi_status == BMI_SUCCESS) bmi_status = check_coordinates(grid, "get_grid_y")
+    if (bmi_status == BMI_SUCCESS) y = grids(grid)%y
   end procedure ! wrf_hydro_grid_y
 
-  ! Get the z-coordinates of the nodes of a computational grid.
+  ! Get the z-coordinates of the nodes of a computational grid. No grid of
+  ! WRF-Hydro's BMI has a third dimension yet.
   module procedure wrf_hydro_grid_z
-    z = STUB_1D_D
+    z = -1.d0
+    bmi_status = check_grid(grid, "get_grid_z")
+    if (bmi_status /= BMI_SUCCESS) return
+    call warn("get_grid_z: grid " // str(grid) // " has rank " // str(grids(grid)%rank) // &
+         ", so its nodes have no z")
     bmi_status = BMI_FAILURE
   end procedure ! wrf_hydro_grid_z
 
-  ! Get the number of nodes in an unstructured grid.
+  ! Get the number of nodes in the grid: the grid size, for any type of grid.
   module procedure wrf_hydro_grid_node_count
-    count = STUB_I
-    bmi_status = BMI_FAILURE
+    count = -1
+    bmi_status = check_grid(grid, "get_grid_node_count")
+    if (bmi_status == BMI_SUCCESS) count = grids(grid)%n_nodes
   end procedure ! wrf_hydro_grid_node_count
 
   ! Get the number of edges in an unstructured grid.
   module procedure wrf_hydro_grid_edge_count
-    count = STUB_I
-    bmi_status = BMI_FAILURE
+    count = -1
+    bmi_status = check_grid_type(grid, "get_grid_edge_count", UNSTRUCTURED_TYPES)
+    if (bmi_status == BMI_SUCCESS) count = size(grids(grid)%edge_nodes) / 2
   end procedure ! wrf_hydro_grid_edge_count
 
-  ! Get the number of faces in an unstructured grid.
+  ! Get the number of faces in an unstructured grid. The channel network has
+  ! none.
   module procedure wrf_hydro_grid_face_count
-    count = STUB_I
-    bmi_status = BMI_FAILURE
+    count = -1
+    bmi_status = check_grid_type(grid, "get_grid_face_count", UNSTRUCTURED_TYPES)
+    if (bmi_status == BMI_SUCCESS) count = 0
   end procedure ! wrf_hydro_grid_face_count
 
-  ! Get the edge-node connectivity.
+  ! Get the edge-node connectivity: for each edge, the 0-based ids of its two
+  ! nodes. In the channel network an edge goes from a node to the node its
+  ! water flows into.
   module procedure wrf_hydro_grid_edge_nodes
-    edge_nodes = STUB_1D_I
-    bmi_status = BMI_FAILURE
+    bmi_status = check_grid_type(grid, "get_grid_edge_nodes", UNSTRUCTURED_TYPES)
+    if (bmi_status == BMI_SUCCESS) bmi_status = &
+         check_length("get_grid_edge_nodes", grid, size(edge_nodes), size(grids(grid)%edge_nodes))
+    if (bmi_status == BMI_SUCCESS) then
+       edge_nodes = grids(grid)%edge_nodes
+    else
+       edge_nodes = -1
+    end if
   end procedure ! wrf_hydro_grid_edge_nodes
 
-  ! Get the face-edge connectivity.
+  ! Get the face-edge connectivity: nothing, as the channel network has no
+  ! faces. So do get_grid_face_nodes and get_grid_nodes_per_face.
   module procedure wrf_hydro_grid_face_edges
-    face_edges = STUB_1D_I
-    bmi_status = BMI_FAILURE
+    bmi_status = check_grid_type(grid, "get_grid_face_edges", UNSTRUCTURED_TYPES)
+    if (bmi_status == BMI_SUCCESS) &
+         bmi_status = check_length("get_grid_face_edges", grid, size(face_edges), 0)
+    if (bmi_status /= BMI_SUCCESS) face_edges = -1
   end procedure ! wrf_hydro_grid_face_edges
 
   ! Get the face-node connectivity.
   module procedure wrf_hydro_grid_face_nodes
-    face_nodes = STUB_1D_I
-    bmi_status = BMI_FAILURE
+    bmi_status = check_grid_type(grid, "get_grid_face_nodes", UNSTRUCTURED_TYPES)
+    if (bmi_status == BMI_SUCCESS) &
+         bmi_status = check_length("get_grid_face_nodes", grid, size(face_nodes), 0)
+    if (bmi_status /= BMI_SUCCESS) face_nodes = -1
   end procedure ! wrf_hydro_grid_face_nodes
 
   ! Get the number of nodes for each face.
   module procedure wrf_hydro_grid_nodes_per_face
-    nodes_per_face = STUB_I
-    bmi_status = BMI_FAILURE
+    bmi_status = check_grid_type(grid, "get_grid_nodes_per_face", UNSTRUCTURED_TYPES)
+    if (bmi_status == BMI_SUCCESS) &
+         bmi_status = check_length("get_grid_nodes_per_face", grid, size(nodes_per_face), 0)
+    if (bmi_status /= BMI_SUCCESS) nodes_per_face = -1
   end procedure ! wrf_hydro_grid_nodes_per_face
 
   ! ------------------------------------
   ! Non-BMI procedures
   ! ------------------------------------
 
-  ! --- following set of subroutines handles the conversion of 1d flat index
-  !     to 2d or 3d dimensions ---
-  subroutine index_to_multidim_3d(index, nx, ny, i, j, k)
-    integer, intent(in) :: index, nx, ny
-    integer, intent(out) :: i,j,k
-    i = modulo(index-1, nx)
-    j = modulo((index-1) / nx, ny)
-    k = (index-1)  / (ny * nx)
-    i = i + 1
-    j = j + 1
-    k = k + 1
-  end subroutine index_to_multidim_3d
-
-  subroutine index_to_multidim_2d(index, nx, i, j)
-    integer, intent(in) :: index, nx
-    integer, intent(out) :: i,j
-    i = modulo(index-1, nx)
-    j = (index-1) / nx
-    i = i + 1
-    j = j + 1
-  end subroutine index_to_multidim_2d
-
-  ! --- following set of subroutines set the indices of a 2d or 3d
-  !     variable for its given type ---
-  subroutine set_2d_var_at_indices_int(var, inds, src)
-    integer, intent(inout) :: var(:,:)
-    integer, intent(in) :: inds(:)
-    integer, intent(in) :: src(:)
-    integer :: index, ii, i, j, var_shape(2), nx
-    var_shape = shape(var)
-    nx = var_shape(1)
-    do ii=1,size(inds)
-       call index_to_multidim(inds(ii), nx, i, j)
-       var(i,j) = src(ii)
-    end do
-  end subroutine set_2d_var_at_indices_int
-
-  subroutine set_3d_var_at_indices_int(var, inds, src)
-    integer, intent(inout) :: var(:,:,:)
-    integer, intent(in) :: inds(:)
-    integer, intent(in) :: src(:)
-    integer :: index, ii, i, j, k, var_shape(3), nx, ny
-    var_shape = shape(var)
-    nx = var_shape(1)
-    ny = var_shape(2)
-    do ii=1,size(inds)
-       call index_to_multidim(inds(ii), nx, ny, i, j, k)
-       var(i,j,k) = src(ii)
-    end do
-  end subroutine set_3d_var_at_indices_int
-
-  subroutine set_2d_var_at_indices_float(var, inds, src)
-    real, intent(inout) :: var(:,:)
-    integer, intent(in) :: inds(:)
-    real, intent(in) :: src(:)
-    integer :: index, ii, i, j, var_shape(2), nx
-    var_shape = shape(var)
-    nx = var_shape(1)
-    do ii=1,size(inds)
-       call index_to_multidim(inds(ii), nx, i, j)
-       var(i,j) = src(ii)
-    end do
-  end subroutine set_2d_var_at_indices_float
-
-  subroutine set_3d_var_at_indices_float(var, inds, src)
-    real, intent(inout) :: var(:,:,:)
-    integer, intent(in) :: inds(:)
-    real, intent(in) :: src(:)
-    integer :: index, ii, i, j, k, var_shape(3), nx, ny
-    var_shape = shape(var)
-    nx = var_shape(1)
-    ny = var_shape(2)
-    do ii=1,size(inds)
-       call index_to_multidim(inds(ii), nx, ny, i, j, k)
-       var(i,j,k) = src(ii)
-    end do
-  end subroutine set_3d_var_at_indices_float
-
-  subroutine set_2d_var_at_indices_double(var, inds, src)
-    double precision, intent(inout) :: var(:,:)
-    integer, intent(in) :: inds(:)
-    double precision, intent(in) :: src(:)
-    integer :: index, ii, i, j, var_shape(2), nx
-    var_shape = shape(var)
-    nx = var_shape(1)
-    do ii=1,size(inds)
-       call index_to_multidim(inds(ii), nx, i, j)
-       var(i,j) = src(ii)
-    end do
-  end subroutine set_2d_var_at_indices_double
-
-  subroutine set_3d_var_at_indices_double(var, inds, src)
-    double precision, intent(inout) :: var(:,:,:)
-    integer, intent(in) :: inds(:)
-    double precision, intent(in) :: src(:)
-    integer :: index, ii, i, j, k, var_shape(3), nx, ny
-    var_shape = shape(var)
-    nx = var_shape(1)
-    ny = var_shape(2)
-    do ii=1,size(inds)
-       call index_to_multidim(inds(ii), nx, ny, i, j, k)
-       var(i,j,k) = src(ii)
-    end do
-  end subroutine set_3d_var_at_indices_double
-
-  ! Model introspection.
+  ! Model introspection: the variables and grids of this run, from the
+  ! registry.
   module procedure print_model_info
+    integer :: i, g
+    character(len=:), allocatable :: text
+    if (model_state /= MODEL_INITIALIZED) then
+       print *, "WRF-Hydro BMI: the model is not initialized, or is already finalized"
+       return
+    end if
+    print '(a)', "WRF-Hydro BMI variables (name, grid, type, units, role: description):"
+    do i = 1, N_VARS
+       if (.not. available(i)) cycle
+       print '(2x, a, ", grid ", i0, ", ", a, ", ", a, ", ", a, ": ", a)', trim(VARIABLES(i)%name), &
+            VARIABLES(i)%grid, trim(TYPE_NAMES(VARIABLES(i)%type)), trim(VARIABLES(i)%units), &
+            trim(ROLE_NAMES(VARIABLES(i)%role)), trim(VARIABLES(i)%description)
+    end do
+    print '(a)', "WRF-Hydro BMI grids (id: type, rank, nodes):"
+    do g = 0, MAX_GRID_ID
+       if (.not. grid_exists(g)) cycle
+       text = str(g) // ": " // trim(grids(g)%type) // ", rank " // str(grids(g)%rank) // ", " // &
+            str(grids(g)%n_nodes) // " nodes"
+       if (allocated(grids(g)%edge_nodes)) text = text // ", " // str(size(grids(g)%edge_nodes) / 2) // " edges"
+       if (.not. allocated(grids(g)%x)) text = text // ", coordinates unknown"
+       print '(2x, a)', text
+    end do
   end procedure ! print_model_info
 
-  ! Check the status and update bmi_status if necessary
+  ! Record the status of a call for a BMI host (see the interface)
   module procedure stat_check
-    if (bmi_status_in == BMI_FAILURE) then
-       print *, "- WARNING BMI_FAILURE: calling backtrace"
+    if (bmi_status_in /= BMI_SUCCESS) then
+       bmi_status_out = BMI_FAILURE
+       print *, "- WARNING: a BMI call returned BMI_FAILURE"
        if (present(advance)) then
           if (advance .eqv. .false.) then
              error stop "STOPPING ON BMI_FAILURE"
           end if
        end if
     end if
-    bmi_status_out = bmi_status_in
   end procedure
 
-  ! Get memory use per array element, in bytes.
-  module procedure wrf_hydro_var_itemsize
-    integer :: res
-    integer :: integer_var
-    real :: real_var
-    double precision :: double_var
-    logical :: logical_var
-    character(BMI_MAX_TYPE_NAME) :: var_type
-    bmi_status = BMI_SUCCESS
-    res = this%get_var_type(name, var_type)
-    select case(var_type)
-    case("integer")
-       size = sizeof(integer_var)
-    case("real")
-       size = sizeof(real_var)
-    case("double precision")
-       size = sizeof(double_var)
-    case("logical")
-       size = sizeof(logical_var)
-    case default
-       size = 0
+  ! BMI_SUCCESS between initialize and finalize, when the model has a state
+  integer function check_initialized(caller) result(bmi_status)
+    character(len=*), intent(in) :: caller
+    if (model_state == MODEL_INITIALIZED) then
+       bmi_status = BMI_SUCCESS
+    else
+       call warn(caller // ": the model is not initialized, or is already finalized")
        bmi_status = BMI_FAILURE
-       print *, "WARNING: variable ", trim(name), " not found in wrf_hydro_var_itemsize"
-    end select
-  end procedure ! wrf_hydro_var_itemsize
+    end if
+  end function check_initialized
 
+  ! Go to the run directory, where WRF-Hydro reads namelist.hrldas and
+  ! hydro.namelist (it opens them in the current directory). config_file is
+  !  - "" or "no config file": the run directory is the current directory;
+  !  - a directory: the run directory;
+  !  - a file in the run directory: namelist.hrldas, or a file of the BMI's
+  !    settings. The settings are read from the file's namelist group
+  !    &wrf_hydro_bmi, if it has one.
+  ! The current directory belongs to the whole process, so a relative path the
+  ! host uses afterwards starts from the run directory too.
+  ! Fails, with a warning and back in the directory it started in, if
+  ! config_file is neither a directory nor a file, if its &wrf_hydro_bmi group
+  ! cannot be read, or if the run directory lacks a namelist: WRF-Hydro would
+  ! stop the whole process.
+  integer function enter_run_directory(config_file, settings) result(bmi_status)
+    character(len=*), intent(in) :: config_file
+    type(bmi_settings), intent(out) :: settings
+    character(len=*), parameter :: caller = "wrf_hydro_initialize"
+    character(len=*), parameter :: NAMELISTS(2) = [character(len=15) :: "namelist.hrldas", "hydro.namelist"]
+    character(len=:), allocatable :: name, start_dir, run_dir
+    logical :: found
+    integer :: k
+    bmi_status = BMI_SUCCESS
+    name = trim(config_file)
+    start_dir = current_directory()
+    if (name == "" .or. name == "no config file") then
+       continue
+    else if (change_directory(name)) then
+       continue                      ! a directory, now the current one
+    else
+       inquire(file=name, exist=found)
+       if (.not. found) then
+          call warn(caller // ": config_file " // name // " is neither a directory nor a file")
+          bmi_status = BMI_FAILURE
+          return
+       end if
+       bmi_status = read_settings(name, settings)
+       if (bmi_status /= BMI_SUCCESS) return
+       k = index(name, "/", back=.true.)
+       if (k > 0) then
+          run_dir = name(1:max(k - 1, 1))
+          if (.not. change_directory(run_dir)) then
+             call warn(caller // ": cannot go to " // run_dir // ", the directory of config_file " // name)
+             bmi_status = BMI_FAILURE
+             return
+          end if
+       end if
+    end if
+    do k = 1, size(NAMELISTS)
+       inquire(file=trim(NAMELISTS(k)), exist=found)
+       if (.not. found) then
+          call warn(caller // ": the run directory " // current_directory() // " has no " // &
+               trim(NAMELISTS(k)) // ". Give initialize the run directory, or a file in it, as config_file")
+          if (start_dir /= "") found = change_directory(start_dir)
+          bmi_status = BMI_FAILURE
+          return
+       end if
+    end do
+  end function enter_run_directory
+
+  ! Read the BMI's settings from the namelist group &wrf_hydro_bmi of a file.
+  ! A file without the group, such as namelist.hrldas, leaves the defaults.
+  integer function read_settings(file, settings) result(bmi_status)
+    character(len=*), intent(in) :: file
+    type(bmi_settings), intent(inout) :: settings
+    logical :: diag_files
+    namelist /wrf_hydro_bmi/ diag_files
+    integer :: unit, ios
+    character(len=512) :: message
+    bmi_status = BMI_SUCCESS
+    diag_files = settings%diag_files
+    message = ""
+    open(newunit=unit, file=file, status="old", action="read", iostat=ios, iomsg=message)
+    if (ios /= 0) then
+       call warn("wrf_hydro_initialize: config_file " // file // " cannot be opened: " // trim(message))
+       bmi_status = BMI_FAILURE
+       return
+    end if
+    read(unit, nml=wrf_hydro_bmi, iostat=ios, iomsg=message)
+    close(unit)
+    if (ios > 0) then
+       call warn("wrf_hydro_initialize: the group &wrf_hydro_bmi of config_file " // file // &
+            " cannot be read: " // trim(message))
+       bmi_status = BMI_FAILURE
+       return
+    end if
+    ! (ios < 0: the file ends without the group)
+    settings%diag_files = diag_files
+  end function read_settings
+
+  ! The current directory, or "" if it cannot be found
+  function current_directory() result(path)
+    character(len=:), allocatable :: path
+    character(kind=c_char) :: buffer(MAX_PATH)
+    integer :: n, k
+    path = ""
+    if (.not. c_associated(c_getcwd(buffer, int(MAX_PATH, c_size_t)))) return
+    n = 0
+    do while (n < MAX_PATH)
+       if (buffer(n + 1) == c_null_char) exit
+       n = n + 1
+    end do
+    path = repeat(" ", n)
+    do k = 1, n
+       path(k:k) = buffer(k)
+    end do
+  end function current_directory
+
+  ! Make path the current directory. False if it is not a directory that
+  ! can be entered.
+  logical function change_directory(path)
+    character(len=*), intent(in) :: path
+    change_directory = c_chdir(trim(path) // c_null_char) == 0
+  end function change_directory
+
+  ! Find a variable of this run: i is its index in the registry's VARIABLES.
+  ! Fails, with a warning, outside initialize..finalize and for a name the
+  ! run does not have.
+  integer function lookup(name, caller, i) result(bmi_status)
+    character(len=*), intent(in) :: name, caller
+    integer, intent(out) :: i
+    i = 0
+    bmi_status = check_initialized(caller)
+    if (bmi_status /= BMI_SUCCESS) return
+    i = find_var(name)
+    if (i == 0) then
+       call warn(caller // ": this run has no variable " // trim(name))
+       bmi_status = BMI_FAILURE
+    end if
+  end function lookup
+
+  ! A view of the values of a variable of this run, of the given type. Fails,
+  ! with a warning, for a variable of another type and, when setting, for an
+  ! output: update computes it, so a value set before would not be used.
+  integer function get_view(name, vtype, caller, setting, view) result(bmi_status)
+    character(len=*), intent(in) :: name, caller
+    integer, intent(in) :: vtype
+    logical, intent(in) :: setting
+    type(var_view), intent(out) :: view
+    integer :: i
+    bmi_status = lookup(name, caller, i)
+    if (bmi_status /= BMI_SUCCESS) return
+    if (VARIABLES(i)%type /= vtype) then
+       call warn(caller // ": variable " // trim(name) // " is " // &
+            trim(TYPE_NAMES(VARIABLES(i)%type)) // ", not " // trim(TYPE_NAMES(vtype)))
+       bmi_status = BMI_FAILURE
+    else if (setting .and. VARIABLES(i)%role == ROLE_OUT) then
+       call warn(caller // ": variable " // trim(name) // &
+            " is an output: update computes it, so a value set now would not be used")
+       bmi_status = BMI_FAILURE
+    else
+       view = var_values(i)
+    end if
+  end function get_view
+
+  ! A grid of this run. Fails, with a warning, outside initialize..finalize
+  ! and for an id the run does not have.
+  integer function check_grid(grid, caller) result(bmi_status)
+    integer, intent(in) :: grid
+    character(len=*), intent(in) :: caller
+    bmi_status = check_initialized(caller)
+    if (bmi_status /= BMI_SUCCESS) return
+    if (.not. grid_exists(grid)) then
+       call warn(caller // ": this run has no grid " // str(grid))
+       bmi_status = BMI_FAILURE
+    end if
+  end function check_grid
+
+  ! A grid of this run, of one of the given types. Fails, with a warning, for
+  ! a grid of another type, to which the caller does not apply.
+  integer function check_grid_type(grid, caller, types) result(bmi_status)
+    integer, intent(in) :: grid
+    character(len=*), intent(in) :: caller, types(:)
+    bmi_status = check_grid(grid, caller)
+    if (bmi_status /= BMI_SUCCESS) return
+    if (.not. any(types == grids(grid)%type)) then
+       call warn(caller // ": grid " // str(grid) // " is " // trim(grids(grid)%type) // &
+            ", to which this function does not apply")
+       bmi_status = BMI_FAILURE
+    end if
+  end function check_grid_type
+
+  ! A grid whose node coordinates are known. Only the land grid's can be
+  ! unknown: they come from the file LAND_SPATIAL_META_FLNM of hydro.namelist.
+  integer function check_coordinates(grid, caller) result(bmi_status)
+    integer, intent(in) :: grid
+    character(len=*), intent(in) :: caller
+    if (allocated(grids(grid)%x) .and. allocated(grids(grid)%y)) then
+       bmi_status = BMI_SUCCESS
+    else
+       call warn(caller // ": the node coordinates of grid " // str(grid) // " are unknown. The land " // &
+            "grid's come from the file LAND_SPATIAL_META_FLNM of hydro.namelist")
+       bmi_status = BMI_FAILURE
+    end if
+  end function check_coordinates
+
+  ! BMI_SUCCESS if a caller's buffer of n_buffer values fits the n values of
+  ! a grid function's result exactly
+  integer function check_length(caller, grid, n_buffer, n) result(bmi_status)
+    character(len=*), intent(in) :: caller
+    integer, intent(in) :: grid, n_buffer, n
+    if (n_buffer == n) then
+       bmi_status = BMI_SUCCESS
+    else
+       call warn(caller // ": the result for grid " // str(grid) // " has " // str(n) // &
+            " values, but the buffer has room for " // str(n_buffer))
+       bmi_status = BMI_FAILURE
+    end if
+  end function check_length
+
+  ! Bytes per value of a variable type
+  integer function item_size(vtype)
+    integer, intent(in) :: vtype
+    select case (vtype)
+    case (TYPE_INTEGER)
+       item_size = storage_size(1) / 8
+    case (TYPE_REAL)
+       item_size = storage_size(1.0) / 8
+    case default
+       item_size = storage_size(1d0) / 8
+    end select
+  end function item_size
+
+  ! BMI_SUCCESS if a caller's buffer of n_buffer values fits a variable of
+  ! n_var values exactly: get_value and set_value copy all the values or none
+  integer function check_size(name, n_buffer, n_var) result(bmi_status)
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: n_buffer, n_var
+    if (n_buffer == n_var) then
+       bmi_status = BMI_SUCCESS
+    else
+       call warn("variable " // trim(name) // " has " // str(n_var) // &
+            " values, but the buffer has room for " // str(n_buffer))
+       bmi_status = BMI_FAILURE
+    end if
+  end function check_size
+
+  ! BMI_SUCCESS if there is one value per index, and every index is a valid
+  ! flat index (1 to n_var, in array element order) into a variable
+  integer function check_indices(name, inds, n_values, n_var) result(bmi_status)
+    character(len=*), intent(in) :: name
+    integer, intent(in) :: inds(:)
+    integer, intent(in) :: n_values, n_var
+    if (size(inds) /= n_values) then
+       call warn("variable " // trim(name) // ": " // str(size(inds)) // " indices but " // &
+            str(n_values) // " values")
+       bmi_status = BMI_FAILURE
+    else if (any(inds < 1 .or. inds > n_var)) then
+       call warn("variable " // trim(name) // ": an index is outside 1 to " // str(n_var))
+       bmi_status = BMI_FAILURE
+    else
+       bmi_status = BMI_SUCCESS
+    end if
+  end function check_indices
+
+  ! ------------------------------------
+  ! Parallel BMI procedures
+  ! ------------------------------------
+
+  ! Give WRF-Hydro the communicator to run on, before initialize. Without
+  ! this, WRF-Hydro runs on MPI_COMM_WORLD, and initializes MPI itself if the
+  ! host has not (see finalize). WRF-Hydro works on a copy of comm, so its
+  ! messages cannot mix with the host's.
   module procedure parallel_initialize_mpi
     use module_cpl_land, only : HYDRO_COMM_WORLD
+    use mpi
+    logical :: mpi_started
+    integer :: ierr
+    bmi_status = BMI_FAILURE
+    if (model_state /= MODEL_NEW) then
+       call warn("parallel_initialize must come before initialize")
+       return
+    end if
+    call MPI_Initialized(mpi_started, ierr)
+    if (.not. mpi_started) then
+       call warn("parallel_initialize: MPI is not initialized. Initialize it first, or leave it to " // &
+            "WRF-Hydro by not calling parallel_initialize")
+       return
+    end if
+    if (comm == MPI_COMM_NULL) then
+       call warn("parallel_initialize: the communicator is MPI_COMM_NULL")
+       return
+    end if
+    ! a second call replaces the communicator of the first
+    if (HYDRO_COMM_WORLD /= MPI_COMM_NULL) call MPI_Comm_free(HYDRO_COMM_WORLD, ierr)
+    call MPI_Comm_dup(comm, HYDRO_COMM_WORLD, ierr)
+    if (ierr /= MPI_SUCCESS) then
+       call warn("parallel_initialize: MPI_Comm_dup failed")
+       return
+    end if
     bmi_status = BMI_SUCCESS
-    HYDRO_COMM_WORLD = comm
-  end procedure ! wrf_hydro_parallel_initialize_mpi
-  ! module procedure parallel_initialize_mpif08
-  !   use module_cpl_land, only : HYDRO_COMM_WORLD
-  !   bmi_status = BMI_SUCCESS
-  !   HYDRO_COMM_WORLD = comm%MPI_VAL
-  !   print  *, "FIN PARALLLEL INIT"
-  ! end procedure ! wrf_hydro_parallel_initialize_mpif08
+  end procedure ! parallel_initialize_mpi
+
+  ! The partition functions below extend the BMI for parallel models, but no
+  ! specification says what they return, and WRF-Hydro does not support them.
+  ! Under MPI each process's grids are its own part of the model's: the land
+  ! grid's coordinates say where the part lies in the whole grid. Only
+  ! get_grid_partition_size works: it is get_grid_size, the size of the part.
 
   module procedure get_grid_partition_size
-    use module_cpl_land, only : HYDRO_COMM_WORLD
     bmi_status = this%get_grid_size(grid, size)
   end procedure ! get_grid_partition_size
 
   module procedure get_grid_partition_range
-    bmi_status = BMI_FAILURE
+    start = -1
+    end = -1
+    bmi_status = unsupported("get_grid_partition_range")
   end procedure ! get_grid_partition_range
 
   module procedure get_grid_global_node_nr
-    bmi_status = BMI_FAILURE
+    global_index = -1
+    bmi_status = unsupported("get_grid_global_node_nr")
   end procedure ! get_grid_global_node_nr
 
   module procedure get_grid_global_edge_nr
-    bmi_status = BMI_FAILURE
+    global_index = -1
+    bmi_status = unsupported("get_grid_global_edge_nr")
   end procedure ! get_grid_global_edge_nr
 
   module procedure get_grid_global_face_nr
-    bmi_status = BMI_FAILURE
+    global_index = -1
+    bmi_status = unsupported("get_grid_global_face_nr")
   end procedure ! get_grid_global_face_nr
 
   module procedure get_grid_node_partition
-    bmi_status = BMI_FAILURE
+    partition = -1
+    bmi_status = unsupported("get_grid_node_partition")
   end procedure ! get_grid_node_partition
 
   module procedure get_grid_edge_partition
-    bmi_status = BMI_FAILURE
+    partition = -1
+    bmi_status = unsupported("get_grid_edge_partition")
   end procedure ! get_grid_edge_partition
 
   module procedure get_grid_face_partition
-    bmi_status = BMI_FAILURE
+    partition = -1
+    bmi_status = unsupported("get_grid_face_partition")
   end procedure ! get_grid_face_partition
 
   module procedure get_grid_partition_node_count
-    bmi_status = BMI_FAILURE
+    count = -1
+    bmi_status = unsupported("get_grid_partition_node_count")
   end procedure ! get_grid_partition_node_count
 
   module procedure get_grid_partition_edge_count
-    bmi_status = BMI_FAILURE
+    count = -1
+    bmi_status = unsupported("get_grid_partition_edge_count")
   end procedure ! get_grid_partition_edge_count
 
   module procedure get_grid_partition_face_count
-    bmi_status = BMI_FAILURE
+    count = -1
+    bmi_status = unsupported("get_grid_partition_face_count")
   end procedure ! get_grid_partition_face_count
 
+  ! BMI_FAILURE, with a warning, for a function WRF-Hydro does not support
+  integer function unsupported(caller) result(bmi_status)
+    character(len=*), intent(in) :: caller
+    call warn(caller // ": WRF-Hydro does not support this function")
+    bmi_status = BMI_FAILURE
+  end function unsupported
 
 end submodule bmi_wrf_hydro_nwm_smod
