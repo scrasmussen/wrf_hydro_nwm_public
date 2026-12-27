@@ -10,7 +10,7 @@
 ! files diag_hydro.<rank>: then unit 6 goes to diag_hydro.<rank>.
 !
 ! A check that reproduces a known bug is registered in CMakeLists.txt with
-! KNOWN_BUGS <id>, using the ids in PLAN.md. That sets WILL_FAIL, so the check
+! KNOWN_BUGS <id>, an id that names the bug. That sets WILL_FAIL, so the check
 ! "passes" while the bug is present and fails once the bug is fixed.
 module bmi_test_utils
   use, intrinsic :: iso_fortran_env, only: error_unit
@@ -18,23 +18,35 @@ module bmi_test_utils
   implicit none
   private
 
-  public :: CONFIG_FILE, EXPOSED_VARS, VALID_GRID_TYPES
+  public :: CONFIG_FILE, EXPOSED_VARS, FORCING_VARS, FORCING_UNITS, VALID_GRID_TYPES
   public :: SENTINEL_INT, SENTINEL_REAL, SENTINEL_DBLE
   public :: check_name, start_test, test_arg, test_arg_int, test_arg_dble
   public :: test_env_dble, test_env_str, test_fail, test_passed, test_note
   public :: assert_success, assert_failure, assert_true
   public :: assert_equal, assert_close
   public :: initialize_model, seconds_per_time_unit, in_list, to_str
-  public :: get_typed, set_typed, same_values
+  public :: get_typed, set_typed, same_values, write_outputs
 
   ! config_file passed to initialize(): the namelists are in the run directory
   character(len=*), parameter :: CONFIG_FILE = "namelist.hrldas"
 
-  ! Variables the BMI lists for the Croton case. GLACT is left out: it is only
-  ! allocated when Crocus is on (crocus_opt /= 0), which Croton does not use.
-  ! qlink1, the deprecated name of streamflow, works but is not listed.
-  character(len=10), parameter :: EXPOSED_VARS(5) = [character(len=10) :: &
-       "IVGTYP", "ISLTYP", "soldrain", "moddrain", "streamflow"]
+  ! Variables the BMI lists for the Croton case Gridded. Left out: GLACT, only
+  ! allocated when Crocus is on (crocus_opt /= 0), which Croton does not use;
+  ! velocity, only computed by Muskingum-Cunge routing (channel_option 2),
+  ! where Gridded uses diffusive wave (3); the forcing, only in the forcing
+  ! mode; and qlink1, the deprecated name of streamflow, which works but is
+  ! not listed.
+  character(len=13), parameter :: EXPOSED_VARS(24) = [character(len=13) :: &
+       "IVGTYP", "ISLTYP", "soldrain", "moddrain", "infxsrt", "sfcheadrt", "SNEQV", "SNOWH", &
+       "SFCRUNOFF", "UDRUNOFF", "ACCPRCP", "SMOIS", "SH2O", "TSLB", "sfcheadsubrt", "zwattablrt", &
+       "streamflow", "HLINK", "QLateral", "RESHT", "QLAKEI", "QLAKEO", "z_gwsubbas", "qout_gwsubbas"]
+
+  ! The forcing of the forcing mode (setting forcing_from_bmi), with their
+  ! units: inputs on the land grid, named as in the LDASIN files
+  character(len=8), parameter :: FORCING_VARS(8) = [character(len=8) :: &
+       "T2D", "Q2D", "U2D", "V2D", "PSFC", "LWDOWN", "SWDOWN", "RAINRATE"]
+  character(len=8), parameter :: FORCING_UNITS(8) = [character(len=8) :: &
+       "K", "kg kg-1", "m s-1", "m s-1", "Pa", "W m-2", "W m-2", "mm s-1"]
 
   ! Grid types defined by the BMI specification
   character(len=24), parameter :: VALID_GRID_TYPES(7) = [character(len=24) :: &
@@ -272,6 +284,35 @@ contains
        call test_fail("unknown type '" // vtype // "' of variable '" // var // "'")
     end select
   end subroutine set_typed
+
+  ! Write the values of every output variable, as doubles, to an open
+  ! unformatted stream file, for bmi_input_affects_update.sh
+  subroutine write_outputs(model, unit, n_outputs)
+    use bmif_2_0, only: BMI_MAX_TYPE_NAME, BMI_MAX_VAR_NAME
+    class(bmi), intent(inout) :: model
+    integer, intent(in) :: unit
+    integer, intent(out) :: n_outputs
+    character(len=BMI_MAX_VAR_NAME), pointer :: outputs(:)
+    character(len=BMI_MAX_TYPE_NAME) :: otype
+    ! a variable, not associate (name => trim(...)): gfortran (12.5 and 14.3
+    ! at least) frees twice the value of an associate name whose selector is
+    ! a character expression, and the program aborts ("double free detected")
+    character(len=:), allocatable :: name
+    double precision, allocatable :: values(:)
+    integer :: i, grid, n, status, n_untouched
+    outputs => null()
+    call assert_success(model%get_output_var_names(outputs), "get_output_var_names")
+    n_outputs = size(outputs)
+    do i = 1, n_outputs
+       name = trim(outputs(i))
+       call assert_success(model%get_var_type(name, otype), "get_var_type('" // name // "')")
+       call assert_success(model%get_var_grid(name, grid), "get_var_grid('" // name // "')")
+       call assert_success(model%get_grid_size(grid, n), "get_grid_size(" // to_str(grid) // ")")
+       call get_typed(model, name, trim(otype), n, values, status, n_untouched)
+       call assert_success(status, "get_value('" // name // "')")
+       write(unit) values
+    end do
+  end subroutine write_outputs
 
   ! the arrays hold the same values, a NaN matching a NaN
   logical function same_values(a, b)

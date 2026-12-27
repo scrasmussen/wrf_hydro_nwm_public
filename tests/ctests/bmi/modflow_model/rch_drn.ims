@@ -1,0 +1,15 @@
+BEGIN options
+  PRINT_OPTION  summary
+END options
+
+BEGIN nonlinear
+  OUTER_DVCLOSE  1.0e-6
+  OUTER_MAXIMUM  50
+END nonlinear
+
+BEGIN linear
+  INNER_MAXIMUM  100
+  INNER_DVCLOSE  1.0e-8
+  INNER_RCLOSE  1.0e-6
+  LINEAR_ACCELERATION  bicgstab
+END linear

@@ -123,6 +123,9 @@ contains
     ! allocate(character(len("")+1) :: f_subcomponent_name)
     ! f_subcomponent_name = ""//c_null_char
     ! c_subcomponent_name = f_to_c_str(f_subcomponent_name )
+
+    ! the errors above stop the program
+    bmi_status = BMI_SUCCESS
   end procedure ! modflow_initialize
 
   ! Advance the model one time step.
@@ -297,7 +300,6 @@ contains
     use GwfModule, only: GwfModelType
     use GwtModule, only: GwtModelType
 
-    double precision, allocatable :: grid_x(:), grid_y(:)
     double precision, allocatable, dimension(:) :: src, src_, src_flipped
     character(len=LENBOUNDNAME) :: bndName
     integer(I4B) :: ngwfpack, iterm
@@ -311,11 +313,11 @@ contains
     bmi_status = this%get_var_grid(name, grid)
     bmi_status = this%get_grid_size(grid, grid_size)
 
-    bmi_status = this%get_grid_x(grid, grid_x)
-    bmi_status = this%get_grid_y(grid, grid_y)
-
-    nx = size(grid_x) - 1
-    ny = size(grid_y) - 1
+    ! get_grid_x and get_grid_y give the cell edges: one more than the
+    ! columns and the rows
+    bmi_status = this%get_grid_xy_count(grid, nx, ny)
+    nx = nx - 1
+    ny = ny - 1
     nxny = nx*ny
 
     allocate(src(grid_size))
@@ -446,8 +448,8 @@ contains
 
   ! End time of the model.
   module procedure modflow_end_time
-    use mf6bmi, only: get_start_time
-    bmi_status = get_start_time(time)
+    use mf6bmi, only: get_end_time
+    bmi_status = get_end_time(time)
   end procedure ! modflow_end_time
 
   ! Time step of the model.
@@ -458,8 +460,27 @@ contains
 
   ! Time units of the model.
   module procedure modflow_time_units
-    units = "d"
+    ! TIME_UNITS of MODFLOW's TDIS file, as a UDUNITS string
+    use TdisModule, only: itmuni
+    units = ""
+    bmi_status = BMI_FAILURE
+    if (.not. associated(itmuni)) return   ! before initialize
     bmi_status = BMI_SUCCESS
+    select case (itmuni)
+    case (1)
+       units = "s"
+    case (2)
+       units = "min"
+    case (3)
+       units = "h"
+    case (4)
+       units = "d"
+    case (5)
+       units = "year"
+    case default
+       ! TIME_UNITS undefined: MODFLOW's times have no unit
+       bmi_status = BMI_FAILURE
+    end select
   end procedure ! modflow_time_units
 
   ! Current time of the model.
@@ -493,14 +514,20 @@ contains
     use mf6bmi, only: get_var_shape
     character(kind=c_char), dimension(BMI_LENVARADDRESS) :: c_var_address
     integer :: grid_rank
-    integer(c_int) :: var_rank
     integer(c_int), allocatable :: c_var_shape(:)
 
     bmi_status = get_modflow_var_address(c_var_address, grid)
     bmi_status = this%get_grid_rank(grid, grid_rank)
+    ! the caller allocates shape, with get_grid_rank values
+    if (size(shape) /= grid_rank) then
+       print *, "ERROR: get_grid_shape: grid ", grid, " has rank ", grid_rank, &
+            ", but shape has room for ", size(shape), " values"
+       shape = -1
+       bmi_status = BMI_FAILURE
+       return
+    end if
     allocate(c_var_shape(grid_rank))
     bmi_status = get_var_shape(c_var_address, c_var_shape)
-    allocate(shape(grid_rank))
     shape = c_var_shape
   end procedure ! modflow_grid_shape
 
@@ -512,17 +539,17 @@ contains
   function calc_grid_size(grid_shape) result(size_i)
     integer, intent(in) :: grid_shape(:)
     integer :: size_i
-    integer :: i
-    size_i = 1
-    do i=1,size(shape(grid_shape))
-       size_i = size_i * grid_shape(i)
-    end do
+    size_i = product(grid_shape)
   end function calc_grid_size
 
   ! Get the total number of elements in the computational grid.
   module procedure modflow_grid_size
     integer, allocatable :: grid_shape(:)
-    integer :: i
+    integer :: grid_rank
+    size = -1
+    bmi_status = this%get_grid_rank(grid, grid_rank)
+    if (bmi_status /= BMI_SUCCESS .or. grid_rank < 0) return
+    allocate(grid_shape(grid_rank))
     bmi_status = this%get_grid_shape(grid, grid_shape)
     size = calc_grid_size(grid_shape)
   end procedure ! modflow_grid_size
@@ -621,83 +648,66 @@ contains
 
   ! Get the x-coordinates of the nodes of a computational grid.
   module procedure modflow_grid_x
-    use mf6bmiGrid, only: get_var_grid
-    use MemoryManagerModule, only: mem_setptr
-    use MemoryHelperModule, only: create_mem_path
-    use KindModule, only: I4B
-    use mf6bmiUtil, only: get_model_name
-    use ConstantsModule, only: LENMODELNAME
+    integer :: x_count, y_count, i
 
-    ! use mf6bmiGrid, only: bmif_get_var_grid
-    character(c_char), dimension(BMI_LENVARADDRESS) :: c_var_address
-    integer(kind=c_int) :: var_grid
-    real(kind=c_double), allocatable :: c_grid_x(:)
-    integer :: grid_rank
-    integer(I4B), dimension(:), pointer, contiguous :: grid_shape_x
-    ! integer(I4B), dimension(1) :: grid_shape_x
-    integer(I4B) :: x_size, i
-    character(len=LENMODELNAME) :: model_name
-
-    bmi_status = get_modflow_var_address(c_var_address, grid)
-    bmi_status = get_var_grid(c_var_address, var_grid)
-
-    model_name = get_model_name(var_grid)
-
-    bmi_status = this%get_grid_rank(grid, grid_rank)
-
-    call mem_setptr(grid_shape_x, "MSHAPE", create_mem_path(model_name, 'DIS'))
-    ! print *, "grid_shape_x: ", grid_shape_x
-
-    x_size = grid_shape_x(size(grid_shape_x)) + 1
-    ! print *, "grid_shape_x(size(grid_shape_x))", grid_shape_x(size(grid_shape_x)), x_size
-
-    allocate(c_grid_x(x_size))
-    allocate(x(x_size))
-
-    c_grid_x(1:x_size) = [(i, i=0, x_size - 1)]
-    x = c_grid_x
+    ! the caller allocates x, with as many values as get_grid_xy_count says
+    bmi_status = this%get_grid_xy_count(grid, x_count, y_count)
+    if (bmi_status == BMI_SUCCESS .and. size(x) /= x_count) then
+       print *, "ERROR: get_grid_x: grid ", grid, " has ", x_count, &
+            " x values, but x has room for ", size(x)
+       bmi_status = BMI_FAILURE
+    end if
+    if (bmi_status /= BMI_SUCCESS) then
+       x = -1.d0
+       return
+    end if
+    x = [(dble(i), i = 0, x_count - 1)]
   end procedure ! modflow_grid_x
 
   ! Get the y-coordinates of the nodes of a computational grid.
   module procedure modflow_grid_y
+    integer :: x_count, y_count, i
+
+    ! the caller allocates y, with as many values as get_grid_xy_count says
+    bmi_status = this%get_grid_xy_count(grid, x_count, y_count)
+    if (bmi_status == BMI_SUCCESS .and. size(y) /= y_count) then
+       print *, "ERROR: get_grid_y: grid ", grid, " has ", y_count, &
+            " y values, but y has room for ", size(y)
+       bmi_status = BMI_FAILURE
+    end if
+    if (bmi_status /= BMI_SUCCESS) then
+       y = -1.d0
+       return
+    end if
+    y = [(dble(i), i = y_count - 1, 0, -1)]
+  end procedure ! modflow_grid_y
+
+  ! Not part of the BMI: the numbers of values get_grid_x and get_grid_y give.
+  ! They are the cell edges of the model's DIS grid, whose MSHAPE ends in the
+  ! numbers of rows and columns.
+  module procedure modflow_grid_xy_count
     use mf6bmiGrid, only: get_var_grid
     use MemoryManagerModule, only: mem_setptr
     use MemoryHelperModule, only: create_mem_path
     use KindModule, only: I4B
     use mf6bmiUtil, only: get_model_name
     use ConstantsModule, only: LENMODELNAME
-
-    ! use mf6bmiGrid, only: bmif_get_var_grid
     character(c_char), dimension(BMI_LENVARADDRESS) :: c_var_address
     integer(kind=c_int) :: var_grid
-    real(kind=c_double), allocatable :: c_grid_y(:)
-    integer :: grid_rank
-    integer(I4B), dimension(:), pointer, contiguous :: grid_shape_y
-    ! integer(I4B), dimension(1) :: grid_shape_y
-    integer(I4B) :: y_size, i
+    integer(I4B), dimension(:), pointer, contiguous :: dis_shape
     character(len=LENMODELNAME) :: model_name
 
+    x_count = -1
+    y_count = -1
     bmi_status = get_modflow_var_address(c_var_address, grid)
+    if (bmi_status /= BMI_SUCCESS) return
     bmi_status = get_var_grid(c_var_address, var_grid)
-
+    if (bmi_status /= BMI_SUCCESS) return
     model_name = get_model_name(var_grid)
-
-    bmi_status = this%get_grid_rank(grid, grid_rank)
-
-    call mem_setptr(grid_shape_y, "MSHAPE", create_mem_path(model_name, 'DIS'))
-    ! print *, "grid_shape_y: ", grid_shape_y
-
-    y_size = grid_shape_y(size(grid_shape_y) - 1) + 1
-    ! print *, "grid_shape_y(size(grid_shape_y) - 1)", grid_shape_y(size(grid_shape_y) - 1), y_size
-
-    allocate(c_grid_y(y_size))
-    allocate(y(y_size))
-
-    c_grid_y(1:y_size) = [(i, i=y_size - 1, 0, -1)]
-    ! print *, c_grid_y
-
-    y = c_grid_y
-  end procedure ! modflow_grid_y
+    call mem_setptr(dis_shape, "MSHAPE", create_mem_path(model_name, 'DIS'))
+    x_count = dis_shape(size(dis_shape)) + 1
+    y_count = dis_shape(size(dis_shape) - 1) + 1
+  end procedure ! modflow_grid_xy_count
 
   ! Get the z-coordinates of the nodes of a computational grid.
   module procedure modflow_grid_z
@@ -891,10 +901,10 @@ contains
   end procedure ! modflow_var_itemsize
 
   function f_to_c_str(f_str) result(c_str)
-    character(len=BMI_MAX_COMPONENT_NAME) :: f_str
+    character(len=*), intent(in) :: f_str
     character(c_char) :: c_str(BMI_MAX_COMPONENT_NAME)
     integer :: i, name_len
-    name_len = len(trim(f_str))
+    name_len = min(len_trim(f_str), BMI_MAX_COMPONENT_NAME - 1)
     do i=1,name_len
        c_str(i) = f_str(i:i)
     end do
@@ -902,7 +912,7 @@ contains
   end function f_to_c_str
 
   subroutine capitalize_f_str(f_str, length)
-    character(len=BMI_MAX_COMPONENT_NAME), intent(inout) :: f_str
+    character(len=*), intent(inout) :: f_str
     integer, intent(in) :: length
     character :: a
     integer :: i, str_len

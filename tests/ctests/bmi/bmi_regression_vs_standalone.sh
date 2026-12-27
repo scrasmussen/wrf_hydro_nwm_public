@@ -7,6 +7,14 @@
 # usage: bmi_regression_vs_standalone.sh <bmi_rundir.sh> <case dir> <tables dir>
 #            <work dir> <wrf_hydro> <wrf_hydro_bmi> [<run hours>] [-- <launcher>...]
 #
+# The BMI program runs with the arguments in the environment variable
+# BMI_TEST_ARGS, if it is set, separated by blanks.
+#
+# <wrf_hydro_bmi> may be a Python driver (a file ending in .py), such as
+# src/CPL/BMI_cpl/wrf_hydro_nwm_bmi_driver.py. It then runs with the Python
+# that the environment variable BMI_TEST_PYTHON names, or python3, and the test
+# is skipped (exit status 77) if that Python has no numpy.
+#
 # With a launcher, both programs run under it: bmi_mpiexec.sh with its
 # options, to run them on several MPI processes. Its exit status 77, when
 # mpiexec cannot start them here, skips the test.
@@ -40,9 +48,24 @@ if [ $# -gt 0 ]; then
     launcher=("$@")
 fi
 
-for exe in "${standalone_exe}" "${bmi_exe}"; do
-    [ -x "${exe}" ] || { echo "FAIL: executable not found: ${exe}"; exit 1; }
-done
+[ -x "${standalone_exe}" ] || { echo "FAIL: executable not found: ${standalone_exe}"; exit 1; }
+bmi_command=("${bmi_exe}")
+case "${bmi_exe}" in
+    *.py)
+        [ -f "${bmi_exe}" ] || { echo "FAIL: Python driver not found: ${bmi_exe}"; exit 1; }
+        python=${BMI_TEST_PYTHON:-python3}
+        if ! "${python}" -c "import numpy" > /dev/null 2>&1; then
+            echo "BMI TEST SKIPPED: ${python} has no numpy"
+            exit 77
+        fi
+        bmi_command=("${python}" "${bmi_exe}") ;;
+    *)
+        [ -x "${bmi_exe}" ] || { echo "FAIL: executable not found: ${bmi_exe}"; exit 1; } ;;
+esac
+if [ -n "${BMI_TEST_ARGS:-}" ]; then
+    read -r -a bmi_args <<< "${BMI_TEST_ARGS}"
+    bmi_command+=("${bmi_args[@]}")
+fi
 
 hours_option=()
 [ -n "${run_hours}" ] && hours_option=(--run-hours "${run_hours}")
@@ -50,18 +73,18 @@ hours_option=()
 mkdir -p "${work_dir}"
 status=0
 for run in standalone bmi; do
-    if [ "${run}" = "standalone" ]; then exe=${standalone_exe}; else exe=${bmi_exe}; fi
+    if [ "${run}" = "standalone" ]; then command=("${standalone_exe}"); else command=("${bmi_command[@]}"); fi
     bash "${rundir_script}" --case "${case_dir}" --tables "${tables_dir}" \
         --dir "${work_dir}/${run}" --all-output ${hours_option[@]+"${hours_option[@]}"} || exit 1
-    echo "running ${launcher[*]+${launcher[*]} }${exe} in ${work_dir}/${run}"
-    (cd "${work_dir}/${run}" && ${launcher[@]+"${launcher[@]}"} "${exe}" > "${run}.log" 2>&1)
+    echo "running ${launcher[*]+${launcher[*]} }${command[*]} in ${work_dir}/${run}"
+    (cd "${work_dir}/${run}" && ${launcher[@]+"${launcher[@]}"} "${command[@]}" > "${run}.log" 2>&1)
     run_status=$?
     if [ ${run_status} -eq 77 ] && [ ${#launcher[@]} -gt 0 ]; then
         grep -h "BMI TEST SKIPPED" "${work_dir}/${run}/${run}.log"
         exit 77
     fi
     if [ ${run_status} -ne 0 ]; then
-        echo "FAIL: ${exe} exited with status ${run_status}; see ${work_dir}/${run}/${run}.log"
+        echo "FAIL: ${command[*]} exited with status ${run_status}; see ${work_dir}/${run}/${run}.log"
         tail -20 "${work_dir}/${run}/${run}.log"
         status=1
     fi
@@ -96,7 +119,7 @@ for file in ${standalone_files}; do
     fi
 done
 if [ ${n_differ} -gt 0 ]; then
-    echo "FAIL: ${n_differ} of ${n_files} output files differ between wrf_hydro and wrf_hydro_bmi"
+    echo "FAIL: ${n_differ} of ${n_files} output files differ between wrf_hydro and ${bmi_exe##*/}"
     exit 1
 fi
-echo "PASS: all ${n_files} output files are identical between wrf_hydro and wrf_hydro_bmi"
+echo "PASS: all ${n_files} output files are identical between wrf_hydro and ${bmi_exe##*/}"

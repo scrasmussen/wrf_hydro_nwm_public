@@ -51,6 +51,7 @@ module bmi_modflow_mod
      procedure :: get_grid_y => modflow_grid_y
      procedure :: get_grid_z => modflow_grid_z
      procedure :: get_grid_flipped => modflow_grid_flipped
+     procedure :: get_grid_xy_count => modflow_grid_xy_count
      procedure :: get_grid_node_count => modflow_grid_node_count
      procedure :: get_grid_edge_count => modflow_grid_edge_count
      procedure :: get_grid_face_count => modflow_grid_face_count
@@ -416,7 +417,7 @@ module bmi_modflow_mod
     module function modflow_grid_shape(this, grid, shape) result(bmi_status)
       class(bmi_modflow), intent(in) :: this
       integer, intent(in) :: grid
-      integer, dimension(:), intent(out), allocatable :: shape
+      integer, dimension(:), intent(out) :: shape
       integer :: bmi_status
     end function modflow_grid_shape
 
@@ -440,7 +441,7 @@ module bmi_modflow_mod
     module function modflow_grid_x(this, grid, x) result(bmi_status)
       class(bmi_modflow), intent(in) :: this
       integer, intent(in) :: grid
-      double precision, dimension(:), intent(out), allocatable :: x
+      double precision, dimension(:), intent(out) :: x
       integer :: bmi_status
     end function modflow_grid_x
 
@@ -448,7 +449,7 @@ module bmi_modflow_mod
     module function modflow_grid_y(this, grid, y) result(bmi_status)
       class(bmi_modflow), intent(in) :: this
       integer, intent(in) :: grid
-      double precision, dimension(:), intent(out), allocatable :: y
+      double precision, dimension(:), intent(out) :: y
       integer :: bmi_status
     end function modflow_grid_y
 
@@ -470,6 +471,17 @@ module bmi_modflow_mod
       double precision, dimension(:), intent(out), allocatable :: dst
       integer :: bmi_status
     end function modflow_grid_flipped
+
+    ! Not part of the BMI: the numbers of values get_grid_x and get_grid_y
+    ! give for a grid, so that a caller can size its arrays for them. The
+    ! values are the positions of the cell edges of the model's DIS grid, so
+    ! there is one more than the grid's columns and one more than its rows.
+    module function modflow_grid_xy_count(this, grid, x_count, y_count) result(bmi_status)
+      class(bmi_modflow), intent(in) :: this
+      integer, intent(in) :: grid
+      integer, intent(out) :: x_count, y_count
+      integer :: bmi_status
+    end function modflow_grid_xy_count
 
     ! Get the number of nodes in an unstructured grid.
     module function modflow_grid_node_count(this, grid, count) result(bmi_status)

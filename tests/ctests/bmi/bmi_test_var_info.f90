@@ -7,9 +7,11 @@
 !   grid <var>             the variable's grid is complete and consistent
 !   location               every exposed variable has a node/edge/face location
 !   not_registered <var>   the variable is unknown to the BMI (get_var_grid fails)
-!   grid_ids               the grid ids of decision D2 in PLAN.md: the land
-!                          variables share grid 0, streamflow is on grid 3,
-!                          and the run has no grids 1, 2, 4 or 5
+!   grid_ids [<grid>...]   the BMI's grid ids: every
+!                          listed variable is on its grid (0 land, 1 soil,
+!                          2 routing, 3 channel, 4 lakes, 5 groundwater
+!                          buckets); the run has none of the grids given,
+!                          and all the others, each with a listed variable
 !   alias <old> <new>      <old> is a deprecated name of <new>: same metadata,
 !                          but listed as neither an input nor an output
 program bmi_test_var_info
@@ -125,7 +127,6 @@ contains
          "structured_quadrilateral"])) then
        allocate(grid_shape(rank))
        call assert_success(m%get_grid_shape(grid, grid_shape), "get_grid_shape(" // to_str(grid) // ")")
-       call assert_equal(size(grid_shape), rank, "number of values from get_grid_shape")
        call assert_equal(product(grid_shape), n, "product of the grid shape [" // to_str(grid_shape) // &
             "] vs. grid size")
     end if
@@ -151,20 +152,55 @@ contains
   end subroutine check_not_registered
 
   subroutine check_grid_ids()
-    character(len=8), parameter :: LAND_VARS(4) = [character(len=8) :: "IVGTYP", "ISLTYP", "soldrain", "moddrain"]
+    ! the grid of each variable that the BMI can list
+    character(len=13), parameter :: D2_VARS(34) = [character(len=13) :: &
+         "IVGTYP", "ISLTYP", "soldrain", "moddrain", "GLACT", "infxsrt", "sfcheadrt", "SNEQV", &
+         "SNOWH", "SFCRUNOFF", "UDRUNOFF", "ACCPRCP", "T2D", "Q2D", "U2D", "V2D", "PSFC", "LWDOWN", &
+         "SWDOWN", "RAINRATE", &
+         "SMOIS", "SH2O", "TSLB", &
+         "sfcheadsubrt", "zwattablrt", &
+         "streamflow", "HLINK", "velocity", "QLateral", &
+         "RESHT", "QLAKEI", "QLAKEO", &
+         "z_gwsubbas", "qout_gwsubbas"]
+    integer, parameter :: D2_GRIDS(34) = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &
+         1, 1, 1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5]
     character(len=BMI_MAX_TYPE_NAME) :: gtype
-    integer :: i, grid
-    do i = 1, size(LAND_VARS)
-       call assert_success(m%get_var_grid(trim(LAND_VARS(i)), grid), "get_var_grid('" // trim(LAND_VARS(i)) // "')")
-       call assert_equal(grid, 0, "get_var_grid('" // trim(LAND_VARS(i)) // "'), the land grid")
+    character(len=BMI_MAX_VAR_NAME), pointer :: inputs(:), outputs(:)
+    character(len=BMI_MAX_VAR_NAME), allocatable :: names(:)
+    logical :: used(0:5), absent(0:5)
+    integer :: i, k, grid
+    inputs => null()
+    outputs => null()
+    call assert_success(m%get_input_var_names(inputs), "get_input_var_names")
+    call assert_success(m%get_output_var_names(outputs), "get_output_var_names")
+    names = [inputs, outputs]
+    used = .false.
+    do i = 1, size(names)
+       k = findloc(D2_VARS, trim(names(i)), 1)
+       call assert_true(k > 0, "'" // trim(names(i)) // "' is listed, but this check does not know its grid")
+       call assert_success(m%get_var_grid(trim(names(i)), grid), "get_var_grid('" // trim(names(i)) // "')")
+       call assert_equal(grid, D2_GRIDS(k), "get_var_grid('" // trim(names(i)) // "')")
+       used(grid) = .true.
     end do
-    call assert_success(m%get_var_grid("streamflow", grid), "get_var_grid('streamflow')")
-    call assert_equal(grid, 3, "get_var_grid('streamflow'), the channel network")
-    do grid = 1, 5
-       if (grid == 3) cycle
-       call assert_failure(m%get_grid_type(grid, gtype), "get_grid_type(" // to_str(grid) // &
-            "), a grid without variables in this run")
+    absent = .false.
+    do i = 1, command_argument_count() - 1
+       grid = test_arg_int(i)
+       call assert_true(grid >= 0 .and. grid <= 5, "grid " // to_str(grid) // " is not one of the BMI's grids, 0 to 5")
+       absent(grid) = .true.
     end do
+    do grid = 0, 5
+       if (absent(grid)) then
+          call assert_failure(m%get_grid_type(grid, gtype), "get_grid_type(" // to_str(grid) // &
+               "), a grid this run does not have")
+          call assert_true(.not. used(grid), "a listed variable is on grid " // to_str(grid) // &
+               ", which this run should not have")
+       else
+          call assert_success(m%get_grid_type(grid, gtype), "get_grid_type(" // to_str(grid) // ")")
+          call assert_true(used(grid), "no listed variable is on grid " // to_str(grid))
+       end if
+    end do
+    call test_note(to_str(size(names)) // " variables, on grids [" // &
+         to_str(pack([0, 1, 2, 3, 4, 5], used)) // "]")
   end subroutine check_grid_ids
 
   ! the same grid, type, units, location and sizes as the new name, and not listed

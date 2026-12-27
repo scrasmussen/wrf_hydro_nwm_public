@@ -21,14 +21,14 @@
 !   probe <n>           MPI_COMM_WORLD has n processes: bmi_mpiexec.sh runs
 !                       this to see whether mpiexec works here
 !   dump <steps>        after <steps> updates, each process writes its part of
-!                       the land grid and the channel network to
-!                       dump.<rank>.txt, for bmi_mpi_partition.sh
+!                       each grid to dump.<rank>.txt, for bmi_mpi_partition.sh
 !
 ! The checks run on one process without mpiexec, or under mpiexec (the
 ! bmi.mpi tests in CMakeLists.txt). Only process 0 prints the pass line, once
 ! every process has finished the check.
 program bmi_test_parallel
   use mpi
+  use bmif_2_0, only: BMI_MAX_TYPE_NAME, BMI_SUCCESS
   use bmi_wrf_hydro_nwm_mod, only: bmi_wrf_hydro_nwm
   use bmi_test_utils
   implicit none
@@ -193,14 +193,19 @@ contains
     call assert_true(all(values == -1), what // ": got [" // to_str(values) // "], expected -1 throughout")
   end subroutine assert_unset
 
-  ! After n_steps updates, write this process's part of the land grid and of
-  ! the channel network to dump.<rank>.txt, a line per land cell, channel
-  ! node and edge. Each is located by its coordinates and carries the
-  ! variables' values there:
+  ! After n_steps updates, write this process's part of each grid to
+  ! dump.<rank>.txt, a line per land cell, soil cell, routing cell, channel
+  ! node and edge, lake and bucket. Each is located by its coordinates and
+  ! carries the variables' values there:
   !   land <x> <y> <IVGTYP> <ISLTYP> <soldrain>
+  !   soil <x> <y> <z> <SMOIS> <TSLB>
+  !   routing <x> <y> <sfcheadsubrt> <zwattablrt>
   !   node <longitude> <latitude> <streamflow>
   !   edge <longitude> <latitude> <longitude> <latitude>   (the upstream node first)
-  ! Lines starting with # describe the part.
+  !   lake <longitude> <latitude> <RESHT> <QLAKEO>
+  !   bucket <longitude> <latitude> <z_gwsubbas> <qout_gwsubbas>
+  ! A grid the run does not have gets no lines. Lines starting with #
+  ! describe the part.
   subroutine check_dump(n_steps)
     integer, intent(in) :: n_steps
     integer :: unit, step
@@ -212,9 +217,33 @@ contains
     write(unit, '(a)') "# process " // to_str(world_rank) // " of " // to_str(world_size) // &
          ", after " // to_str(n_steps) // " updates"
     call dump_land(unit)
+    call dump_soil(unit)
+    call dump_routing(unit)
     call dump_channel(unit)
+    call dump_points(unit, "lake", "RESHT", "QLAKEO")
+    call dump_points(unit, "bucket", "z_gwsubbas", "qout_gwsubbas")
     close(unit)
   end subroutine check_dump
+
+  ! get_value of a real or double precision variable, as doubles
+  function values_of(var, n) result(values)
+    character(len=*), intent(in) :: var
+    integer, intent(in) :: n
+    double precision, allocatable :: values(:)
+    character(len=BMI_MAX_TYPE_NAME) :: vtype
+    integer :: status, n_untouched
+    call assert_success(m%get_var_type(var, vtype), "get_var_type('" // var // "')")
+    call get_typed(m, var, trim(vtype), n, values, status, n_untouched)
+    call assert_success(status, "get_value('" // var // "')")
+  end function values_of
+
+  ! Whether the run has the variable (and so its grid); the BMI warns when it
+  ! has not
+  logical function has_var(var)
+    character(len=*), intent(in) :: var
+    integer :: grid
+    has_var = m%get_var_grid(var, grid) == BMI_SUCCESS
+  end function has_var
 
   subroutine dump_land(unit)
     integer, intent(in) :: unit
@@ -243,6 +272,81 @@ contains
        end do
     end do
   end subroutine dump_land
+
+  ! the soil grid: x and y of the land grid, z per layer; values x fastest,
+  ! then y, then the layers
+  subroutine dump_soil(unit)
+    integer, intent(in) :: unit
+    integer :: grid, nx, ny, nz, i, j, l, k
+    integer :: grid_shape(3)
+    double precision, allocatable :: x(:), y(:), z(:), smois(:), tslb(:)
+    if (.not. has_var("SMOIS")) return
+    call assert_success(m%get_var_grid("SMOIS", grid), "get_var_grid('SMOIS')")
+    call assert_success(m%get_grid_shape(grid, grid_shape), "get_grid_shape (soil)")
+    nz = grid_shape(1)
+    ny = grid_shape(2)
+    nx = grid_shape(3)
+    allocate(x(nx), y(ny), z(nz))
+    call assert_success(m%get_grid_x(grid, x), "get_grid_x (soil)")
+    call assert_success(m%get_grid_y(grid, y), "get_grid_y (soil)")
+    call assert_success(m%get_grid_z(grid, z), "get_grid_z (soil)")
+    smois = values_of("SMOIS", nx * ny * nz)
+    tslb = values_of("TSLB", nx * ny * nz)
+    write(unit, '(a)') "# soil: " // to_str(nz) // " layers of " // to_str(ny) // " rows of " // to_str(nx) // " cells"
+    do l = 1, nz
+       do j = 1, ny
+          do i = 1, nx
+             k = i + nx * (j - 1) + nx * ny * (l - 1)
+             write(unit, '(a, 3(1x, f0.4), 2(1x, es15.8))') "soil", x(i), y(j), z(l), smois(k), tslb(k)
+          end do
+       end do
+    end do
+  end subroutine dump_soil
+
+  subroutine dump_routing(unit)
+    integer, intent(in) :: unit
+    integer :: grid, nx, ny, i, j, k
+    integer :: grid_shape(2)
+    double precision, allocatable :: x(:), y(:), head(:), table(:)
+    if (.not. has_var("sfcheadsubrt")) return
+    call assert_success(m%get_var_grid("sfcheadsubrt", grid), "get_var_grid('sfcheadsubrt')")
+    call assert_success(m%get_grid_shape(grid, grid_shape), "get_grid_shape (routing)")
+    ny = grid_shape(1)
+    nx = grid_shape(2)
+    allocate(x(nx), y(ny))
+    call assert_success(m%get_grid_x(grid, x), "get_grid_x (routing)")
+    call assert_success(m%get_grid_y(grid, y), "get_grid_y (routing)")
+    head = values_of("sfcheadsubrt", nx * ny)
+    table = values_of("zwattablrt", nx * ny)
+    write(unit, '(a)') "# routing: " // to_str(ny) // " rows of " // to_str(nx) // " cells"
+    do j = 1, ny
+       do i = 1, nx
+          k = i + nx * (j - 1)
+          write(unit, '(a, 2(1x, f0.4), 2(1x, es15.8))') "routing", x(i), y(j), head(k), table(k)
+       end do
+    end do
+  end subroutine dump_routing
+
+  ! nodes without edges, located by longitude and latitude, with two
+  ! variables
+  subroutine dump_points(unit, kind, var1, var2)
+    integer, intent(in) :: unit
+    character(len=*), intent(in) :: kind, var1, var2
+    integer :: grid, n, k
+    double precision, allocatable :: x(:), y(:), a(:), b(:)
+    if (.not. has_var(var1)) return
+    call assert_success(m%get_var_grid(var1, grid), "get_var_grid('" // var1 // "')")
+    call assert_success(m%get_grid_node_count(grid, n), "get_grid_node_count (" // kind // ")")
+    allocate(x(n), y(n))
+    call assert_success(m%get_grid_x(grid, x), "get_grid_x (" // kind // ")")
+    call assert_success(m%get_grid_y(grid, y), "get_grid_y (" // kind // ")")
+    a = values_of(var1, n)
+    b = values_of(var2, n)
+    write(unit, '(a)') "# " // kind // ": " // to_str(n) // " nodes"
+    do k = 1, n
+       write(unit, '(a, 2(1x, f0.6), 2(1x, es15.8))') kind, x(k), y(k), a(k), b(k)
+    end do
+  end subroutine dump_points
 
   subroutine dump_channel(unit)
     integer, intent(in) :: unit

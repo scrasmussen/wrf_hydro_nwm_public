@@ -114,12 +114,20 @@ contains
     integer, intent(in) :: grid
     character(len=BMI_MAX_TYPE_NAME) :: gtype
     integer :: value
-    integer, allocatable :: grid_shape(:)
+    integer :: grid_shape(2 + SPARE)
+    double precision :: coords(2 + SPARE)
     call assert_failure(m%get_grid_type(grid, gtype), "get_grid_type(" // to_str(grid) // ")")
     call assert_failure(m%get_grid_rank(grid, value), "get_grid_rank(" // to_str(grid) // ")")
     call assert_failure(m%get_grid_size(grid, value), "get_grid_size(" // to_str(grid) // ")")
-    allocate(grid_shape(2))
-    call assert_failure(m%get_grid_shape(grid, grid_shape), "get_grid_shape(" // to_str(grid) // ")")
+    grid_shape = SENTINEL_INT
+    call assert_failure(m%get_grid_shape(grid, grid_shape(1:2)), "get_grid_shape(" // to_str(grid) // ")")
+    call expect_whole_int(grid_shape, 2, "get_grid_shape(" // to_str(grid) // ")")
+    coords = SENTINEL_DBLE
+    call assert_failure(m%get_grid_x(grid, coords(1:2)), "get_grid_x(" // to_str(grid) // ")")
+    call expect_whole_dble(coords, 2, "get_grid_x(" // to_str(grid) // ")")
+    coords = SENTINEL_DBLE
+    call assert_failure(m%get_grid_y(grid, coords(1:2)), "get_grid_y(" // to_str(grid) // ")")
+    call expect_whole_dble(coords, 2, "get_grid_y(" // to_str(grid) // ")")
   end subroutine check_unknown_grid
 
   subroutine check_get_value_short_dest()
@@ -201,10 +209,27 @@ contains
   ! A grid function given a buffer of the wrong size fails, and writes no
   ! further than the buffer's end
   subroutine check_grid_buffer_wrong_size()
-    integer :: grid, n_edges
+    integer :: grid, n_edges, n_nodes, grid_shape(2)
     double precision :: dvals(3 + SPARE)
+    double precision, allocatable :: coords(:)
     integer, allocatable :: ivals(:)
     call assert_success(m%get_var_grid(VAR, grid), "get_var_grid('" // VAR // "')")
+    ! the shape has get_grid_rank values, and x and y one per column and row
+    allocate(ivals(3 + SPARE), source=SENTINEL_INT)
+    call assert_failure(m%get_grid_shape(grid, ivals(1:3)), "get_grid_shape(" // to_str(grid) // &
+         ") into 3 values, for a grid of rank 2")
+    call expect_whole_int(ivals, 3, "get_grid_shape")
+    call assert_success(m%get_grid_shape(grid, grid_shape), "get_grid_shape(" // to_str(grid) // ")")
+    allocate(coords(grid_shape(2) + 1 + SPARE), source=SENTINEL_DBLE)
+    call assert_failure(m%get_grid_x(grid, coords(1:grid_shape(2) - 1)), "get_grid_x(" // to_str(grid) // &
+         ") into one value fewer than the " // to_str(grid_shape(2)) // " columns")
+    call expect_whole_dble(coords, grid_shape(2) - 1, "get_grid_x")
+    deallocate(coords)
+    allocate(coords(grid_shape(1) + 1 + SPARE), source=SENTINEL_DBLE)
+    call assert_failure(m%get_grid_y(grid, coords(1:grid_shape(1) + 1)), "get_grid_y(" // to_str(grid) // &
+         ") into one value more than the " // to_str(grid_shape(1)) // " rows")
+    call expect_whole_dble(coords, grid_shape(1) + 1, "get_grid_y")
+    deallocate(ivals, coords)
     dvals = SENTINEL_DBLE
     call assert_failure(m%get_grid_spacing(grid, dvals(1:3)), "get_grid_spacing(" // to_str(grid) // &
          ") into 3 values, for a grid of rank 2")
@@ -224,6 +249,16 @@ contains
     call assert_failure(m%get_grid_nodes_per_face(grid, ivals(1:1)), "get_grid_nodes_per_face(" // &
          to_str(grid) // ") into 1 value, for a grid without faces")
     call expect_whole_int(ivals, 1, "get_grid_nodes_per_face")
+    ! the network's x and y have one value per node
+    call assert_success(m%get_grid_node_count(grid, n_nodes), "get_grid_node_count(" // to_str(grid) // ")")
+    allocate(coords(n_nodes + SPARE), source=SENTINEL_DBLE)
+    call assert_failure(m%get_grid_x(grid, coords(1:n_nodes - 1)), "get_grid_x(" // to_str(grid) // &
+         ") into one value fewer than the " // to_str(n_nodes) // " nodes")
+    call expect_whole_dble(coords, n_nodes - 1, "get_grid_x")
+    coords = SENTINEL_DBLE
+    call assert_failure(m%get_grid_y(grid, coords(1:n_nodes - 1)), "get_grid_y(" // to_str(grid) // &
+         ") into one value fewer than the " // to_str(n_nodes) // " nodes")
+    call expect_whole_dble(coords, n_nodes - 1, "get_grid_y")
   end subroutine check_grid_buffer_wrong_size
 
   ! A buffer, index list or pointer of another type than the variable's fails

@@ -443,7 +443,7 @@ module bmif_2_0
       import :: bmi
       class(bmi), intent(in) :: this
       integer, intent(in) :: grid
-      integer, dimension(:), intent(out), allocatable :: shape
+      integer, dimension(:), intent(out) :: shape
       integer :: bmi_status
     end function bmif_get_grid_shape
 
@@ -470,8 +470,7 @@ module bmif_2_0
       import :: bmi
       class(bmi), intent(in) :: this
       integer, intent(in) :: grid
-      ! todo: remove allocatable to match standard
-      double precision, dimension(:), intent(out), allocatable :: x
+      double precision, dimension(:), intent(out) :: x
       integer :: bmi_status
     end function bmif_get_grid_x
 
@@ -480,8 +479,7 @@ module bmif_2_0
       import :: bmi
       class(bmi), intent(in) :: this
       integer, intent(in) :: grid
-      ! todo: remove allocatable to match standard
-      double precision, dimension(:), intent(out), allocatable :: y
+      double precision, dimension(:), intent(out) :: y
       integer :: bmi_status
     end function bmif_get_grid_y
 

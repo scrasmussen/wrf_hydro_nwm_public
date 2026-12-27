@@ -1,0 +1,10 @@
+BEGIN options
+END options
+
+BEGIN packages
+  DIS6   rch_drn.dis   dis
+  IC6    rch_drn.ic    ic
+  NPF6   rch_drn.npf   npf
+  RCH6   rch_drn.rcha  rch
+  DRN6   rch_drn.drn   drn
+END packages

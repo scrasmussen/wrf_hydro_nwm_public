@@ -96,6 +96,10 @@ jobs:
       - name: Install dependencies with pip
         run: |
           python3 -m pip install matplotlib numpy xarray dask netCDF4 pygithub
+          if [ "${{ matrix.configuration }}" = "bmi" ]; then
+             # for the Python tests among the BMI ctests
+             python3 -m pip install bmipy==2.0.1 bmi-tester==0.5.10
+          fi
 
       - name: Compile reference
         run: |
@@ -109,10 +113,14 @@ jobs:
           make -C build -j
 
       - name: Compile candidate
+        id: compile_candidate
         run: |
           CMAKE_ARGS=""
           if [ "${{ matrix.configuration }}" = "bmi" ]; then
-             CMAKE_ARGS="-DBMI=ON"
+             # for the BMI ctests (last step): runtime checks in the BMI layer
+             # and the tests, the Python with NumPy, bmipy and bmi-tester, and
+             # up to 3 MPI processes, whatever the runner's number of cores
+             CMAKE_ARGS="-DBMI=ON -DBMI_RUNTIME_CHECKS=ON -DPython3_EXECUTABLE=$(command -v python3) -DMPIEXEC_PREFLAGS=--oversubscribe"
           fi
 
           cd $GITHUB_WORKSPACE/candidate
@@ -451,3 +459,17 @@ jobs:
           name: test-reports
           path: |
             ${{ github.workspace }}/test_report/*
+
+
+      # BMI ctests (tests/ctests/bmi/README.md): the BMI in Fortran, C and
+      # Python, and runs of wrf_hydro_bmi compared with wrf_hydro. They run
+      # whenever the candidate compiled, even if a comparison above failed.
+      - name: bmi - Run the BMI ctests
+        if: ${{ !cancelled() && matrix.configuration == 'bmi' && steps.compile_candidate.outcome == 'success' }}
+        env:
+          # fail the tests on several MPI processes, rather than skip them,
+          # if mpiexec cannot start the processes
+          BMI_TEST_MPI_REQUIRED: 1
+        run: |
+          cd $GITHUB_WORKSPACE/candidate/build
+          ctest -L bmi -LE modflow --output-on-failure -j $(nproc)

@@ -1,0 +1,11 @@
+BEGIN options
+  TIME_UNITS  hours
+END options
+
+BEGIN dimensions
+  NPER  1
+END dimensions
+
+BEGIN perioddata
+  3.0  3  1.0
+END perioddata

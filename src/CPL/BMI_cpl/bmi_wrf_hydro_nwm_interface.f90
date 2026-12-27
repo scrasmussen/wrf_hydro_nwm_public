@@ -413,7 +413,7 @@ module bmi_wrf_hydro_nwm_mod
     module function wrf_hydro_grid_shape(this, grid, shape) result(bmi_status)
       class(bmi_wrf_hydro_nwm), intent(in) :: this
       integer, intent(in) :: grid
-      integer, dimension(:), intent(out), allocatable :: shape
+      integer, dimension(:), intent(out) :: shape
       integer :: bmi_status
     end function wrf_hydro_grid_shape
 
@@ -437,7 +437,7 @@ module bmi_wrf_hydro_nwm_mod
     module function wrf_hydro_grid_x(this, grid, x) result(bmi_status)
       class(bmi_wrf_hydro_nwm), intent(in) :: this
       integer, intent(in) :: grid
-      double precision, dimension(:), intent(out), allocatable :: x
+      double precision, dimension(:), intent(out) :: x
       integer :: bmi_status
     end function wrf_hydro_grid_x
 
@@ -445,7 +445,7 @@ module bmi_wrf_hydro_nwm_mod
     module function wrf_hydro_grid_y(this, grid, y) result(bmi_status)
       class(bmi_wrf_hydro_nwm), intent(in) :: this
       integer, intent(in) :: grid
-      double precision, dimension(:), intent(out), allocatable :: y
+      double precision, dimension(:), intent(out) :: y
       integer :: bmi_status
     end function wrf_hydro_grid_y
 

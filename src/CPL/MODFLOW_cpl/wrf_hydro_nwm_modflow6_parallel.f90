@@ -59,7 +59,7 @@ program wrf_hydro_nwm_bmi_driver
   integer :: nx, ny, ii, jj, kk, mm
   double precision, allocatable :: x(:,:), x_flat(:)
   double precision, allocatable :: SIMVALS_flat(:), SIMVALS_flat_flipped(:)
-  integer :: rch_grid, rch_rank
+  integer :: rch_grid, rch_rank, rch_x_count, rch_y_count
   double precision, allocatable :: rch_flat(:), rch_soldrain_red(:)
   double precision, allocatable :: grid_x(:), grid_y(:)
 
@@ -147,6 +147,7 @@ program wrf_hydro_nwm_bmi_driver
   ! --- setup soldrain variables
   call stat_check(wrf_hydro%get_var_grid("soldrain", soldrain_grid), bmi_status)
   call stat_check(wrf_hydro%get_grid_rank(soldrain_grid, soldrain_rank), bmi_status)
+  allocate(soldrain_grid_shape(soldrain_rank))
   call stat_check(wrf_hydro%get_grid_shape(soldrain_grid, soldrain_grid_shape), bmi_status)
   soldrain_grid_shape_const = soldrain_grid_shape
   call stat_check(wrf_hydro%get_grid_size(soldrain_grid, soldrain_size), bmi_status)
@@ -154,6 +155,7 @@ program wrf_hydro_nwm_bmi_driver
   ! --- setup moddrain variables
   call stat_check(wrf_hydro%get_var_grid("moddrain", moddrain_grid), bmi_status)
   call stat_check(wrf_hydro%get_grid_rank(moddrain_grid, moddrain_rank), bmi_status)
+  allocate(moddrain_grid_shape(moddrain_rank))
   call stat_check(wrf_hydro%get_grid_shape(moddrain_grid, moddrain_grid_shape), bmi_status)
   moddrain_grid_shape_const = moddrain_grid_shape
   call stat_check(wrf_hydro%get_grid_size(moddrain_grid, moddrain_size), bmi_status)
@@ -161,6 +163,7 @@ program wrf_hydro_nwm_bmi_driver
   ! --- setup modflow x variable
   call stat_check(modflow%get_var_grid("X", x_grid), bmi_status)
   call stat_check(modflow%get_grid_rank(x_grid, x_rank), bmi_status)
+  allocate(x_grid_shape(x_rank))
   call stat_check(modflow%get_grid_shape(x_grid, x_grid_shape), bmi_status)
   x_grid_shape_const = x_grid_shape
   call stat_check(modflow%get_grid_size(x_grid, x_size), bmi_status)
@@ -169,6 +172,10 @@ program wrf_hydro_nwm_bmi_driver
   call stat_check(modflow%get_var_grid("RECHARGE", rch_grid), bmi_status)
   call stat_check(modflow%get_grid_rank(rch_grid, rch_rank), bmi_status)
   call stat_check(modflow%get_grid_size(rch_grid, rch_size), bmi_status)
+  ! get_grid_x and get_grid_y give the cell edges: one more than the columns
+  ! and the rows (get_grid_xy_count is the wrapper's, not the BMI's)
+  call stat_check(modflow%get_grid_xy_count(rch_grid, rch_x_count, rch_y_count), bmi_status)
+  allocate(grid_x(rch_x_count), grid_y(rch_y_count))
   call stat_check(modflow%get_grid_x(rch_grid, grid_x), bmi_status)
   call stat_check(modflow%get_grid_y(rch_grid, grid_y), bmi_status)
 

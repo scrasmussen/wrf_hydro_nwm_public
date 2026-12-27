@@ -34,3 +34,10 @@ target_include_directories(bmi_modflow
   PUBLIC ${modflow_lib_dir}/libmf6.so.p/
   ${modflow_lib_dir}/../src/libmf6core.a.p/
   )
+
+# optional runtime checks and warnings, see BMI_RUNTIME_CHECKS in the top-level
+# CMakeLists.txt
+bmi_show_warnings()
+foreach(bmi_target bmi_modflow wrfhydro_modflow wrfhydro_modflow_parallel)
+  target_compile_options(${bmi_target} PRIVATE ${BMI_RUNTIME_CHECK_FLAGS})
+endforeach()

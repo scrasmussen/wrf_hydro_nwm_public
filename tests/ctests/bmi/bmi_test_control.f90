@@ -3,13 +3,33 @@
 !
 ! The config_* checks start in the parent of the run directory (FROM_PARENT in
 ! CMakeLists.txt) and pass initialize the run directory, or a file in it, as
-! config_file. BMI_TEST_RUN_DIR names the run directory.
+! config_file. BMI_TEST_RUN_DIR names the run directory. The model runs in
+! the run directory, but initialize, update and finalize return to the
+! directory the host called them from.
 program bmi_test_control
   use, intrinsic :: iso_fortran_env, only: output_unit
+  use, intrinsic :: iso_c_binding, only: c_char, c_int, c_ptr, c_size_t, c_null_char, c_associated
   use bmi_wrf_hydro_nwm_mod, only: bmi_wrf_hydro_nwm
   use bmi_test_utils
   implicit none
   type(bmi_wrf_hydro_nwm) :: m
+
+  ! the land model output the first update of the Croton NY case writes
+  character(len=*), parameter :: FIRST_OUTPUT = "201108260100.LDASOUT_DOMAIN1"
+
+  interface
+     ! char *getcwd(char *buf, size_t size)
+     type(c_ptr) function c_getcwd(buf, size) bind(c, name="getcwd")
+       import :: c_ptr, c_char, c_size_t
+       character(kind=c_char), intent(out) :: buf(*)
+       integer(c_size_t), value :: size
+     end function c_getcwd
+     ! int chdir(const char *path)
+     integer(c_int) function c_chdir(path) bind(c, name="chdir")
+       import :: c_int, c_char
+       character(kind=c_char), intent(in) :: path(*)
+     end function c_chdir
+  end interface
 
   call start_test()
   select case (check_name)
@@ -27,6 +47,8 @@ program bmi_test_control
      call check_stdout_unchanged()
   case ("config_directory")
      call check_config_directory()
+  case ("config_host_moves")
+     call check_config_host_moves()
   case ("config_namelist")
      call check_config_namelist()
   case ("config_settings_diag_files")
@@ -100,22 +122,46 @@ contains
          ") was '" // trim(before) // "' before initialize and '" // trim(after) // "' after it")
   end subroutine check_stdout_unchanged
 
-  ! config_file names the run directory: initialize goes there
+  ! config_file names the run directory: the model runs there, and writes its
+  ! outputs there, but the host stays where it is
   subroutine check_config_directory()
+    character(len=:), allocatable :: host
+    host = current_dir()
     call expect_outside_run_directory("before initialize")
     call assert_success(m%initialize(run_dir()), "initialize('" // run_dir() // "')")
-    call assert_true(in_run_directory(), "after initialize, the current directory is not the run directory")
+    call expect_in(host, "after initialize")
     call assert_success(m%update(), "update")
+    call expect_in(host, "after update")
+    call expect_file(run_dir() // "/" // FIRST_OUTPUT, "after update")
+    call assert_success(m%finalize(), "finalize")
+    call expect_in(host, "after finalize")
   end subroutine check_config_directory
+
+  ! the host may change directory between calls, as bmi-tester does: update
+  ! and finalize still run the model in the run directory
+  subroutine check_config_host_moves()
+    character(len=:), allocatable :: run_path
+    call assert_success(m%initialize(run_dir()), "initialize('" // run_dir() // "')")
+    run_path = current_dir() // "/" // run_dir()
+    call go_to("/")
+    call assert_success(m%update(), "update called from /")
+    call expect_in("/", "after update")
+    call expect_file(run_path // "/" // FIRST_OUTPUT, "after update")
+    call assert_success(m%finalize(), "finalize called from /")
+    call expect_in("/", "after finalize")
+  end subroutine check_config_host_moves
 
   ! config_file names namelist.hrldas in the run directory
   subroutine check_config_namelist()
-    character(len=:), allocatable :: config
+    character(len=:), allocatable :: config, host
     config = run_dir() // "/namelist.hrldas"
+    host = current_dir()
     call expect_outside_run_directory("before initialize")
     call assert_success(m%initialize(config), "initialize('" // config // "')")
-    call assert_true(in_run_directory(), "after initialize, the current directory is not the run directory")
+    call expect_in(host, "after initialize")
     call assert_success(m%update(), "update")
+    call expect_in(host, "after update")
+    call expect_file(run_dir() // "/" // FIRST_OUTPUT, "after update")
   end subroutine check_config_namelist
 
   ! a file of BMI settings in the run directory asks for the diag_hydro files:
@@ -127,7 +173,7 @@ contains
     config = run_dir() // "/bmi_settings.nml"
     call write_settings(config, "diag_files = .true.")
     call assert_success(m%initialize(config), "initialize('" // config // "')")
-    call assert_true(in_run_directory(), "after initialize, the current directory is not the run directory")
+    call expect_file(run_dir() // "/diag_hydro.00000", "after initialize")
     name = ""
     inquire(unit=output_unit, named=named, name=name)
     call assert_true(named .and. index(name, "diag_hydro.00000") > 0, &
@@ -184,6 +230,41 @@ contains
     call assert_true(.not. in_run_directory(), when // ", the current directory has the namelists; " // &
          "the check must run in the parent of the run directory")
   end subroutine expect_outside_run_directory
+
+  ! the host is still in its directory
+  subroutine expect_in(dir, when)
+    character(len=*), intent(in) :: dir, when
+    character(len=:), allocatable :: now
+    now = current_dir()
+    call assert_true(now == dir, when // ", the current directory is " // now // ", not " // dir)
+  end subroutine expect_in
+
+  subroutine expect_file(file, when)
+    character(len=*), intent(in) :: file, when
+    logical :: exists
+    inquire(file=file, exist=exists)
+    call assert_true(exists, when // ", there is no file " // file)
+  end subroutine expect_file
+
+  ! the current directory, from getcwd
+  function current_dir() result(dir)
+    character(len=:), allocatable :: dir
+    character(kind=c_char) :: buffer(4096)
+    integer :: n
+    if (.not. c_associated(c_getcwd(buffer, size(buffer, kind=c_size_t)))) &
+         call test_fail("getcwd failed")
+    dir = ""
+    n = 1
+    do while (buffer(n) /= c_null_char)
+       dir = dir // buffer(n)
+       n = n + 1
+    end do
+  end function current_dir
+
+  subroutine go_to(dir)
+    character(len=*), intent(in) :: dir
+    if (c_chdir(dir // c_null_char) /= 0) call test_fail("cannot change directory to " // dir)
+  end subroutine go_to
 
   ! write a file of BMI settings: the namelist group &wrf_hydro_bmi
   subroutine write_settings(file, settings)

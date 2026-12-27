@@ -1,0 +1,19 @@
+# The model of bmi_test_modflow (tests/ctests/bmi): one layer of 3 x 4 cells
+# of 100 m, recharge of 0.001 m/h, and two drains.
+BEGIN options
+END options
+
+BEGIN timing
+  TDIS6  rch_drn.tdis
+END timing
+
+BEGIN models
+  gwf6  rch_drn.nam  rch_drn
+END models
+
+BEGIN exchanges
+END exchanges
+
+BEGIN solutiongroup  1
+  ims6  rch_drn.ims  rch_drn
+END solutiongroup  1

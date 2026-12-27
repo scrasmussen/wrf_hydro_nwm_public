@@ -1,36 +1,147 @@
-"""Python access to WRF-Hydro's BMI through its C binding.
+"""WRF-Hydro's Basic Model Interface (BMI 2.0) for Python.
 
-The functions call libbmi_wrf_hydro_nwm_bind_c.so with ctypes. Each raises
-RuntimeError when the model returns BMI_FAILURE.
+BmiWrfHydro implements the Python BMI, bmipy.Bmi, through WRF-Hydro's C
+binding, libbmi_wrf_hydro_nwm_bind_c.so (see bmi_wrf_hydro_nwm.h), with
+ctypes. It needs numpy; it subclasses bmipy.Bmi when bmipy is installed.
 
-The library is the file named by the environment variable WRF_HYDRO_BMI_LIB
-if that is set. Otherwise it is looked for in ../lib (relative to the current
+    from bmi_wrf_hydro_nwm import BmiWrfHydro
+
+    model = BmiWrfHydro()
+    model.initialize("path/to/run_directory")
+    while model.get_current_time() < model.get_end_time():
+        model.update()
+    model.finalize()
+
+Each method raises RuntimeError when the model returns BMI_FAILURE. WRF-Hydro
+prints a warning that says why.
+
+The library is the file the environment variable WRF_HYDRO_BMI_LIB names, if
+it is set. Otherwise it is looked for in ../lib (relative to the current
 directory, as when running from build/Run), in build/lib of the source tree
 that holds this package, and on the dynamic loader's path (LD_LIBRARY_PATH).
 
-Values come as flat arrays in Fortran order (x varies fastest); get_value
-returns them reshaped to the grid shape, slowest dimension first. Indices for
-the *_at_indices functions are 1-based flat indices into such a flat array.
+Conventions:
+
+- A process has one WRF-Hydro model. WRF-Hydro keeps its state in global
+  variables, so every BmiWrfHydro of a process drives the same model, which
+  can be initialized once.
+- The values of a variable are a flat array, in the order of the model's
+  array: x varies fastest. A C-ordered array of the grid's shape (from
+  get_grid_shape, slowest dimension first) holds them in place.
+- Indices are 0-based indices into that flat array.
+- get_var_type gives numpy's name for the type: int32, float32 or float64.
+- A method that fills an array (get_value, get_grid_shape, get_grid_x, ...)
+  fills the array it is given and returns it. The array must have as many
+  elements as the result. One of another type or memory layout is filled
+  through a copy.
+- get_value_ptr gives a numpy array on the model's own memory, valid until
+  finalize.
+- The model runs in its run directory, but each call returns to the current
+  directory it was called from.
 """
-from . import bmi
+from __future__ import annotations
+
 import ctypes as ct
 import os
+
 import numpy as np
-import sys
-if sys.version_info.major == 2:
-    raise RuntimeError("BMI WRF-Hydro/NWM requires Python 3 or higher.")
 
-LIBRARY_NAME = 'libbmi_wrf_hydro_nwm_bind_c.so'
+from .bmi import (BMI_SUCCESS, BMI_MAX_COMPONENT_NAME, BMI_MAX_VAR_NAME,
+                  BMI_MAX_TYPE_NAME, BMI_MAX_UNITS_NAME, BMI_MAX_LOCATION_NAME)
+
+try:
+    from bmipy import Bmi as _BmiBase
+except ImportError:  # bmipy is optional
+    _BmiBase = object
+
+__all__ = ["BmiWrfHydro", "LIBRARY_NAME", "load_library"]
+
+LIBRARY_NAME = "libbmi_wrf_hydro_nwm_bind_c.so"
+
+# The C types of the variables, as get_var_type in C names them, with numpy's
+_DTYPES = {
+    "int": np.dtype(np.intc),
+    "float": np.dtype(np.float32),
+    "double": np.dtype(np.float64),
+}
+_CTYPES = {
+    np.dtype(np.intc): ct.c_int,
+    np.dtype(np.float32): ct.c_float,
+    np.dtype(np.float64): ct.c_double,
+}
+
+_INT_P = ct.POINTER(ct.c_int)
+_DOUBLE_P = ct.POINTER(ct.c_double)
+
+# The arguments of the C functions (bmi_wrf_hydro_nwm.h). Arrays are passed
+# as addresses, c_void_p: the methods check their type and size.
+_SIGNATURES = {
+    "initialize": [ct.c_char_p],
+    "update": [],
+    "update_until": [ct.c_double],
+    "finalize": [],
+    "get_component_name": [ct.c_char_p],
+    "get_input_item_count": [_INT_P],
+    "get_output_item_count": [_INT_P],
+    "get_input_var_names": [ct.POINTER(ct.c_char_p)],
+    "get_output_var_names": [ct.POINTER(ct.c_char_p)],
+    "get_var_grid": [ct.c_char_p, _INT_P],
+    "get_var_type": [ct.c_char_p, ct.c_char_p],
+    "get_var_units": [ct.c_char_p, ct.c_char_p],
+    "get_var_itemsize": [ct.c_char_p, _INT_P],
+    "get_var_nbytes": [ct.c_char_p, _INT_P],
+    "get_var_location": [ct.c_char_p, ct.c_char_p],
+    "get_current_time": [_DOUBLE_P],
+    "get_start_time": [_DOUBLE_P],
+    "get_end_time": [_DOUBLE_P],
+    "get_time_units": [ct.c_char_p],
+    "get_time_step": [_DOUBLE_P],
+    "get_value": [ct.c_char_p, ct.c_void_p],
+    "get_value_ptr": [ct.c_char_p, ct.POINTER(ct.c_void_p)],
+    "get_value_at_indices": [ct.c_char_p, ct.c_void_p, ct.c_void_p, ct.c_int],
+    "set_value": [ct.c_char_p, ct.c_void_p],
+    "set_value_at_indices": [ct.c_char_p, ct.c_void_p, ct.c_int, ct.c_void_p],
+    "get_grid_rank": [ct.c_int, _INT_P],
+    "get_grid_size": [ct.c_int, _INT_P],
+    "get_grid_type": [ct.c_int, ct.c_char_p],
+    "get_grid_shape": [ct.c_int, ct.c_void_p],
+    "get_grid_spacing": [ct.c_int, ct.c_void_p],
+    "get_grid_origin": [ct.c_int, ct.c_void_p],
+    "get_grid_x": [ct.c_int, ct.c_void_p],
+    "get_grid_y": [ct.c_int, ct.c_void_p],
+    "get_grid_z": [ct.c_int, ct.c_void_p],
+    "get_grid_node_count": [ct.c_int, _INT_P],
+    "get_grid_edge_count": [ct.c_int, _INT_P],
+    "get_grid_face_count": [ct.c_int, _INT_P],
+    "get_grid_edge_nodes": [ct.c_int, ct.c_void_p],
+    "get_grid_face_edges": [ct.c_int, ct.c_void_p],
+    "get_grid_face_nodes": [ct.c_int, ct.c_void_p],
+    "get_grid_nodes_per_face": [ct.c_int, ct.c_void_p],
+}
+
+_library = None
 
 
-def _load_library():
-    path = os.environ.get('WRF_HYDRO_BMI_LIB')
+def load_library():
+    """The C binding, loaded once and declared for ctypes."""
+    global _library
+    if _library is None:
+        library = _open_library()
+        for function, argtypes in _SIGNATURES.items():
+            getattr(library, function).argtypes = argtypes
+            getattr(library, function).restype = ct.c_int
+        _library = library
+    return _library
+
+
+def _open_library():
+    path = os.environ.get("WRF_HYDRO_BMI_LIB")
     if path:
         return ct.CDLL(path)
     package_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = [
-        os.path.join(os.getcwd(), '..', 'lib', LIBRARY_NAME),
-        os.path.join(package_dir, '..', '..', '..', '..', 'build', 'lib', LIBRARY_NAME),
+        os.path.join(os.getcwd(), "..", "lib", LIBRARY_NAME),
+        os.path.join(package_dir, "..", "..", "..", "..", "build", "lib", LIBRARY_NAME),
         LIBRARY_NAME,
     ]
     errors = []
@@ -44,457 +155,307 @@ def _load_library():
                   "\n  ".join(errors))
 
 
-wrf_h = _load_library()
-
-
-def _check(status, function):
-    if status != bmi.BMI_SUCCESS:
-        raise RuntimeError(f"WRF-Hydro BMI: {function} failed")
-
-
-def _name_buffer(name):
-    """A variable name as the NUL-terminated buffer the binding expects."""
-    var_name = ct.create_string_buffer(bmi.BMI_MAX_VAR_NAME)
-    var_name.value = name.encode()
-    return var_name
-
-
-# Variable types as get_var_type reports them, with the numpy type of each
-_INTEGER_TYPES = ('integer', 'int')
-_FLOAT_TYPES = ('real', 'float')
-_DOUBLE_TYPES = ('double precision', 'double')
-
-
-def _value_array(array, dtype, size, what):
-    """Check that a caller's array can be written in place as size values."""
-    if not isinstance(array, np.ndarray) or array.dtype != dtype or \
-       not array.flags.c_contiguous or array.size != size:
-        raise ValueError(f"{what}: expected a contiguous numpy array of {size} "
-                         f"values of type {np.dtype(dtype).name}")
-    return array
-
-
-def _inds_with_count(inds):
-    """The binding's index array: the number of indices, then the indices."""
-    inds = np.asarray(inds, dtype=np.intc).ravel()
-    return np.concatenate(([inds.size], inds)).astype(np.intc)
-
-
-def show_details(arr: np.ndarray):
-    first_col_width = 20
-    details = f"{'array':<{first_col_width}s}: {np.array_str(arr).replace(chr(10),',')}\n"\
-             +f"{'flags':<{first_col_width}s}: {arr.flags.f_contiguous = }, {arr.flags.c_contiguous = }\n"\
-             +f"{'array interface':<{first_col_width}s}: {arr.__array_interface__}\n" \
-             +f"{'strides':<{first_col_width}s}: {arr.strides}\n" \
-             +f"{'datatype':<{first_col_width}s}: {arr.dtype}\n" \
-             +f"{'base':<{first_col_width}s}: {np.array_str(arr.base).replace(chr(10),',') if arr.base is not None else '-'}\n"\
-             +f"{'base flags':<{first_col_width}s}: " + (f"{arr.base.flags.f_contiguous = }, {arr.base.flags.c_contiguous = }\n" if arr.base is not None else "-")
-    return details
-
-# ---------------------------------
-# --- Implemented BMI Functions ---
-# ---------------------------------
-
-# Perform startup tasks for the model. config_file is the run directory, or a
-# file in it: namelist.hrldas, or a file with the BMI's settings in a namelist
-# group &wrf_hydro_bmi. "" means the current directory. WRF-Hydro reads its
-# namelists in the run directory, and initialize makes it the current
-# directory of the whole process.
-wrf_h.initialize.argtypes = [ct.c_char_p]
-wrf_h.initialize.restype = ct.c_int
-def initialize(config_file=""):
-    _check(wrf_h.initialize(config_file.encode()), "initialize")
-
-# Advance the model one time step.
-wrf_h.update.argtypes = []
-wrf_h.update.restype = ct.c_int
-def update():
-    _check(wrf_h.update(), "update")
-
-# Advance the model until the given time.
-wrf_h.update_until.argtypes = [ct.POINTER(ct.c_double)]
-wrf_h.update_until.restype = ct.c_int
-def update_until(time):
-    time = ct.c_double(time)
-    _check(wrf_h.update_until(ct.byref(time)), "update_until")
-
-# Perform teardown tasks for the model.
-wrf_h.finalize.argtypes = []
-wrf_h.finalize.restype = ct.c_int
-def finalize():
-    _check(wrf_h.finalize(), "finalize")
-
-# Get the name of the model.
-wrf_h.get_component_name.argtypes = \
-    [ct.POINTER(ct.c_char * bmi.BMI_MAX_COMPONENT_NAME)]
-wrf_h.get_component_name.restype = ct.c_int
-def get_component_name():
-    model_name = (ct.c_char * bmi.BMI_MAX_COMPONENT_NAME)()
-    _check(wrf_h.get_component_name(ct.byref(model_name)), "get_component_name")
-    return model_name.value.decode()
-
-# Count a model's input variables.
-wrf_h.get_input_item_count.argtypes = [ct.POINTER(ct.c_int)]
-wrf_h.get_input_item_count.restype = ct.c_int
-def get_input_item_count():
-    input_item_count = ct.c_int()
-    _check(wrf_h.get_input_item_count(ct.byref(input_item_count)), "get_input_item_count")
-    return input_item_count.value
-
-# Count a model's output variables.
-wrf_h.get_output_item_count.argtypes = [ct.POINTER(ct.c_int)]
-wrf_h.get_output_item_count.restype = ct.c_int
-def get_output_item_count():
-    output_item_count = ct.c_int()
-    _check(wrf_h.get_output_item_count(ct.byref(output_item_count)), "get_output_item_count")
-    return output_item_count.value
-
-# The binding returns the names one per BMI_MAX_VAR_NAME bytes.
-def _var_names(function, count, what):
-    names = (ct.c_char * (bmi.BMI_MAX_VAR_NAME * count))()
-    function.argtypes = [ct.POINTER(ct.c_char * (bmi.BMI_MAX_VAR_NAME * count))]
-    function.restype = ct.c_int
-    _check(function(ct.byref(names)), what)
-    raw = bytes(names)
-    slots = (raw[i * bmi.BMI_MAX_VAR_NAME:(i + 1) * bmi.BMI_MAX_VAR_NAME]
-             for i in range(count))
-    return tuple(slot.split(b'\0', 1)[0].decode() for slot in slots)
-
-# List a model's input variables.
-def get_input_var_names():
-    return _var_names(wrf_h.get_input_var_names, get_input_item_count(),
-                      "get_input_var_names")
-
-# List a model's output variables.
-def get_output_var_names():
-    return _var_names(wrf_h.get_output_var_names, get_output_item_count(),
-                      "get_output_var_names")
-
-# Get the grid identifier for the given variable.
-wrf_h.get_var_grid.argtypes = \
-    [ct.POINTER(ct.c_char * bmi.BMI_MAX_VAR_NAME),
-     ct.POINTER(ct.c_int)]
-wrf_h.get_var_grid.restype = ct.c_int
-def get_var_grid(name):
-    var_name = _name_buffer(name)
-    grid = ct.c_int()
-    _check(wrf_h.get_var_grid(ct.byref(var_name), ct.byref(grid)), f"get_var_grid('{name}')")
-    return grid.value
-
-# Get the data type of the given variable as a string.
-wrf_h.get_var_type.argtypes = \
-    [ct.POINTER(ct.c_char * bmi.BMI_MAX_VAR_NAME),
-     ct.POINTER(ct.c_char * bmi.BMI_MAX_TYPE_NAME)]
-wrf_h.get_var_type.restype = ct.c_int
-def get_var_type(name):
-    var_name = _name_buffer(name)
-    var_type = ct.create_string_buffer(bmi.BMI_MAX_TYPE_NAME)
-    _check(wrf_h.get_var_type(ct.byref(var_name), ct.byref(var_type)), f"get_var_type('{name}')")
-    return var_type.value.decode()
-
-# Get the units of the given variable.
-wrf_h.get_var_units.argtypes = \
-    [ct.POINTER(ct.c_char * bmi.BMI_MAX_VAR_NAME),
-     ct.POINTER(ct.c_char * bmi.BMI_MAX_UNITS_NAME)]
-wrf_h.get_var_units.restype = ct.c_int
-def get_var_units(name):
-    var_name = _name_buffer(name)
-    units = ct.create_string_buffer(bmi.BMI_MAX_UNITS_NAME)
-    _check(wrf_h.get_var_units(ct.byref(var_name), ct.byref(units)), f"get_var_units('{name}')")
-    return units.value.decode()
-
-# Get memory use per array element, in bytes.
-wrf_h.get_var_itemsize.argtypes = \
-    [ct.POINTER(ct.c_char * bmi.BMI_MAX_VAR_NAME),
-     ct.POINTER(ct.c_int)]
-wrf_h.get_var_itemsize.restype = ct.c_int
-def get_var_itemsize(name):
-    var_name = _name_buffer(name)
-    var_size = ct.c_int()
-    _check(wrf_h.get_var_itemsize(ct.byref(var_name), ct.byref(var_size)),
-           f"get_var_itemsize('{name}')")
-    return var_size.value
-
-# Get size of the given variable, in bytes.
-wrf_h.get_var_nbytes.argtypes = \
-    [ct.POINTER(ct.c_char * bmi.BMI_MAX_VAR_NAME),
-     ct.POINTER(ct.c_int)]
-wrf_h.get_var_nbytes.restype = ct.c_int
-def get_var_nbytes(name):
-    var_name = _name_buffer(name)
-    nbytes = ct.c_int()
-    _check(wrf_h.get_var_nbytes(ct.byref(var_name), ct.byref(nbytes)), f"get_var_nbytes('{name}')")
-    return nbytes.value
-
-# todo: needs to implemented in Fortran
-# Describe where a variable is located: node, edge, or face.
-# wrf_h.get_var_location.argtypes = [ct.POINTER(ct.)]
-# wrf_h.get_var_location.restype = ct.c_int
-# def get_var_location(name):
-#     var_name = ct.create_string_buffer(bmi.BMI_MAX_VAR_NAME)
-#     var_name.value = name.encode()
-#     location = ct.create_string_buffer(bmi.BMI_MAX_TYPE_NAME)
-#     wrf_h.get_var_location(ct.byref(name), ct.byref(location))
-#     return location.value.decode()
-
-# Current time of the model.
-wrf_h.get_current_time.argtypes = [ct.POINTER(ct.c_double)]
-wrf_h.get_current_time.restype = ct.c_int
-def get_current_time():
-    current_time = ct.c_double()
-    _check(wrf_h.get_current_time(ct.byref(current_time)), "get_current_time")
-    return current_time.value
-
-# Start time of the model.
-wrf_h.get_start_time.argtypes = [ct.POINTER(ct.c_double)]
-wrf_h.get_start_time.restype = ct.c_int
-def get_start_time():
-    start_time = ct.c_double()
-    _check(wrf_h.get_start_time(ct.byref(start_time)), "get_start_time")
-    return start_time.value
-
-# End time of the model.
-wrf_h.get_end_time.argtypes = [ct.POINTER(ct.c_double)]
-wrf_h.get_end_time.restype = ct.c_int
-def get_end_time():
-    end_time = ct.c_double()
-    _check(wrf_h.get_end_time(ct.byref(end_time)), "get_end_time")
-    return end_time.value
-
-# Time units of the model.
-wrf_h.get_time_units.argtypes = \
-    [ct.POINTER(ct.c_char * bmi.BMI_MAX_UNITS_NAME)]
-wrf_h.get_time_units.restype = ct.c_int
-def get_time_units():
-    var_units = ct.create_string_buffer(bmi.BMI_MAX_UNITS_NAME)
-    _check(wrf_h.get_time_units(ct.byref(var_units)), "get_time_units")
-    return var_units.value.decode()
-
-# Time step of the model.
-wrf_h.get_time_step.argtypes = [ct.POINTER(ct.c_double)]
-wrf_h.get_time_step.restype = ct.c_int
-def get_time_step():
-    time_step = ct.c_double()
-    _check(wrf_h.get_time_step(ct.byref(time_step)), "get_time_step")
-    return time_step.value
-
-def get_value(name, dest):
-    var_type = get_var_type(name)
-    if var_type in _INTEGER_TYPES:
-        return get_value_int(name, dest)
-    if var_type in _FLOAT_TYPES:
-        return get_value_float(name, dest)
-    if var_type in _DOUBLE_TYPES:
-        return get_value_double(name, dest)
-    raise RuntimeError(f"WRF-Hydro BMI: get_value('{name}'): unknown type '{var_type}'")
-
-def _get_value(function, ctype, dtype, name, dest):
-    grid = get_var_grid(name)
-    grid_size = get_grid_size(grid)
-    _value_array(dest, dtype, grid_size, f"get_value('{name}')")
-    function.argtypes = \
-        [ct.POINTER(ct.c_char * bmi.BMI_MAX_VAR_NAME),
-         ct.POINTER(ctype * grid_size)]
-    function.restype = ct.c_int
-    _check(function(ct.byref(_name_buffer(name)), dest.ctypes.data_as(ct.POINTER(ctype * grid_size))),
-           f"get_value('{name}')")
-    if get_grid_type(grid) in ('uniform_rectilinear', 'rectilinear', 'structured_quadrilateral'):
-        return np.reshape(dest, get_grid_shape(grid))
-    return dest
-
-# Get a copy of values (flattened!) of the given integer variable.
-def get_value_int(name, dest: np.ndarray):
-    return _get_value(wrf_h.get_value_int, ct.c_int, np.intc, name, dest)
-
-# Get a copy of values (flattened!) of the given float variable.
-def get_value_float(name, dest: np.ndarray):
-    return _get_value(wrf_h.get_value_float, ct.c_float, np.float32, name, dest)
-
-# Get a copy of values (flattened!) of the given double variable.
-def get_value_double(name, dest: np.ndarray):
-    return _get_value(wrf_h.get_value_double, ct.c_double, np.float64, name, dest)
-
-# todo: get_value_ptr_int
-# todo: get_value_ptr_float
-# todo: get_value_ptr_double
-
-def get_value_at_indices(name, dest, inds):
-    var_type = get_var_type(name)
-    if var_type in _INTEGER_TYPES:
-        return get_value_at_indices_int(name, dest, inds)
-    if var_type in _FLOAT_TYPES:
-        return get_value_at_indices_float(name, dest, inds)
-    if var_type in _DOUBLE_TYPES:
-        return get_value_at_indices_double(name, dest, inds)
-    raise RuntimeError(f"WRF-Hydro BMI: get_value_at_indices('{name}'): unknown type '{var_type}'")
-
-def _get_value_at_indices(function, ctype, dtype, name, dest, inds):
-    inds_w_len = _inds_with_count(inds)
-    n_inds = inds_w_len.size - 1
-    _value_array(dest, dtype, n_inds, f"get_value_at_indices('{name}')")
-    function.argtypes = \
-        [ct.POINTER(ct.c_char * bmi.BMI_MAX_VAR_NAME),
-         ct.POINTER(ctype * n_inds),
-         ct.POINTER(ct.c_int * (n_inds + 1))]
-    function.restype = ct.c_int
-    _check(function(ct.byref(_name_buffer(name)),
-                    dest.ctypes.data_as(ct.POINTER(ctype * n_inds)),
-                    inds_w_len.ctypes.data_as(ct.POINTER(ct.c_int * (n_inds + 1)))),
-           f"get_value_at_indices('{name}')")
-    return dest
-
-# Get integer values at particular (1-based, flat) indices.
-def get_value_at_indices_int(name, dest, inds):
-    return _get_value_at_indices(wrf_h.get_value_at_indices_int, ct.c_int, np.intc,
-                                 name, dest, inds)
-
-# Get float values at particular (1-based, flat) indices.
-def get_value_at_indices_float(name, dest, inds):
-    return _get_value_at_indices(wrf_h.get_value_at_indices_float, ct.c_float, np.float32,
-                                 name, dest, inds)
-
-# Get double values at particular (1-based, flat) indices.
-def get_value_at_indices_double(name, dest, inds):
-    return _get_value_at_indices(wrf_h.get_value_at_indices_double, ct.c_double, np.float64,
-                                 name, dest, inds)
-
-# dest holds the values to set (the argument names are kept as they were)
-def set_value(name, dest):
-    var_type = get_var_type(name)
-    if var_type in _INTEGER_TYPES:
-        return set_value_int(name, dest)
-    if var_type in _FLOAT_TYPES:
-        return set_value_float(name, dest)
-    if var_type in _DOUBLE_TYPES:
-        return set_value_double(name, dest)
-    raise RuntimeError(f"WRF-Hydro BMI: set_value('{name}'): unknown type '{var_type}'")
-
-def _set_value(function, ctype, dtype, name, src):
-    grid_size = get_grid_size(get_var_grid(name))
-    values = np.ascontiguousarray(src, dtype=dtype).ravel()
-    if values.size != grid_size:
-        raise ValueError(f"set_value('{name}'): expected {grid_size} values, got {values.size}")
-    function.argtypes = \
-        [ct.POINTER(ct.c_char * bmi.BMI_MAX_VAR_NAME),
-         ct.POINTER(ctype * grid_size)]
-    function.restype = ct.c_int
-    _check(function(ct.byref(_name_buffer(name)), values.ctypes.data_as(ct.POINTER(ctype * grid_size))),
-           f"set_value('{name}')")
-
-# Set new values for the given integer variable.
-def set_value_int(name, dest):
-    _set_value(wrf_h.set_value_int, ct.c_int, np.intc, name, dest)
-
-# Set new values for the given float variable.
-def set_value_float(name, dest):
-    _set_value(wrf_h.set_value_float, ct.c_float, np.float32, name, dest)
-
-# Set new values for the given double variable.
-def set_value_double(name, dest):
-    _set_value(wrf_h.set_value_double, ct.c_double, np.float64, name, dest)
-
-# todo: set_value_ptr_int
-# todo: set_value_ptr_float
-# todo: set_value_ptr_double
-
-# dest holds the values to set, one per index (the argument order is kept as
-# it was, and differs from bmipy's set_value_at_indices(name, inds, src))
-def set_value_at_indices(name, dest, inds):
-    var_type = get_var_type(name)
-    if var_type in _INTEGER_TYPES:
-        return set_value_at_indices_int(name, dest, inds)
-    if var_type in _FLOAT_TYPES:
-        return set_value_at_indices_float(name, dest, inds)
-    if var_type in _DOUBLE_TYPES:
-        return set_value_at_indices_double(name, dest, inds)
-    raise RuntimeError(f"WRF-Hydro BMI: set_value_at_indices('{name}'): unknown type '{var_type}'")
-
-def _set_value_at_indices(function, ctype, dtype, name, inds, src):
-    inds_w_len = _inds_with_count(inds)
-    n_inds = inds_w_len.size - 1
-    values = np.ascontiguousarray(src, dtype=dtype).ravel()
-    if values.size != n_inds:
-        raise ValueError(f"set_value_at_indices('{name}'): {n_inds} indices but {values.size} values")
-    function.argtypes = \
-        [ct.POINTER(ct.c_char * bmi.BMI_MAX_VAR_NAME),
-         ct.POINTER(ct.c_int * (n_inds + 1)),
-         ct.POINTER(ctype * n_inds)]
-    function.restype = ct.c_int
-    _check(function(ct.byref(_name_buffer(name)),
-                    inds_w_len.ctypes.data_as(ct.POINTER(ct.c_int * (n_inds + 1))),
-                    values.ctypes.data_as(ct.POINTER(ctype * n_inds))),
-           f"set_value_at_indices('{name}')")
-
-# Set integer values at particular (1-based, flat) indices.
-def set_value_at_indices_int(name, dest, inds):
-    _set_value_at_indices(wrf_h.set_value_at_indices_int, ct.c_int, np.intc, name, inds, dest)
-
-# Set float values at particular (1-based, flat) indices.
-def set_value_at_indices_float(name, dest, inds):
-    _set_value_at_indices(wrf_h.set_value_at_indices_float, ct.c_float, np.float32, name, inds, dest)
-
-# Set double values at particular (1-based, flat) indices.
-def set_value_at_indices_double(name, dest, inds):
-    _set_value_at_indices(wrf_h.set_value_at_indices_double, ct.c_double, np.float64, name, inds, dest)
-
-# Get number of dimensions of the computational grid.
-wrf_h.get_grid_rank.argtypes = \
-    [ct.POINTER(ct.c_int), ct.POINTER(ct.c_int)]
-wrf_h.get_grid_rank.restype = ct.c_int
-def get_grid_rank(grid):
-    var_grid = ct.c_int(grid)
-    rank = ct.c_int()
-    _check(wrf_h.get_grid_rank(ct.byref(var_grid), ct.byref(rank)), f"get_grid_rank({grid})")
-    return rank.value
-
-# Get the total number of elements in the computational grid.
-wrf_h.get_grid_size.argtypes = \
-    [ct.POINTER(ct.c_int), ct.POINTER(ct.c_int)]
-wrf_h.get_grid_size.restype = ct.c_int
-def get_grid_size(grid):
-    var_grid = ct.c_int(grid)
-    size = ct.c_int()
-    _check(wrf_h.get_grid_size(ct.byref(var_grid), ct.byref(size)), f"get_grid_size({grid})")
-    return size.value
-
-# Get the grid type as a string.
-wrf_h.get_grid_type.argtypes = \
-    [ct.POINTER(ct.c_int),
-     ct.POINTER(ct.c_char * bmi.BMI_MAX_TYPE_NAME)]
-wrf_h.get_grid_type.restype = ct.c_int
-def get_grid_type(grid):
-    var_grid = ct.c_int(grid)
-    grid_type = ct.create_string_buffer(bmi.BMI_MAX_TYPE_NAME)
-    _check(wrf_h.get_grid_type(ct.byref(var_grid), ct.byref(grid_type)), f"get_grid_type({grid})")
-    return grid_type.value.decode()
-
-# Get the dimensions of the computational grid, slowest-varying first.
-wrf_h.get_grid_shape.restype = ct.c_int
-def get_grid_shape(grid):
-    rank = get_grid_rank(grid)
-    var_grid = ct.c_int(grid)
-    shape = np.zeros(rank, dtype=np.intc)
-    wrf_h.get_grid_shape.argtypes = \
-        [ct.POINTER(ct.c_int),
-         ct.POINTER(ct.c_int * rank)]
-    _check(wrf_h.get_grid_shape(ct.byref(var_grid), shape.ctypes.data_as(ct.POINTER(ct.c_int * rank))),
-           f"get_grid_shape({grid})")
-    return shape
-
-
-# todo: get_grid_spacing
-# todo: get_grid_origin
-# todo: get_grid_x
-# todo: get_grid_y
-# todo: get_grid_z
-# todo: get_grid_node_count
-# todo: get_grid_edge_count
-# todo: get_grid_face_count
-# todo: get_grid_edge_nodes
-# todo: get_grid_face_nodes
-# todo: get_grid_nodes_per_face
-
-
-# Template for BMI Python C function definitions
-# wrf_h..argtypes = [ct.POINTER(ct.)]
-# wrf_h..restype = ct.c_int
+def _c_name(name):
+    return os.fsencode(name) if isinstance(name, str) else bytes(name)
+
+
+class BmiWrfHydro(_BmiBase):
+    """WRF-Hydro, through the Basic Model Interface: see the module's
+    documentation."""
+
+    def __init__(self):
+        self._lib = load_library()
+
+    # --- calls into the C binding ---
+
+    def _call(self, function, *args, what=None):
+        if getattr(self._lib, function)(*args) != BMI_SUCCESS:
+            raise RuntimeError(f"WRF-Hydro BMI: {what or function} failed")
+
+    def _int(self, function, *args, what=None):
+        value = ct.c_int()
+        self._call(function, *args, ct.byref(value), what=what)
+        return value.value
+
+    def _double(self, function):
+        value = ct.c_double()
+        self._call(function, ct.byref(value))
+        return value.value
+
+    def _string(self, function, size, *args, what=None):
+        buffer = ct.create_string_buffer(size)
+        self._call(function, *args, buffer, what=what)
+        return buffer.value.decode()
+
+    def _names(self, function, count):
+        buffers = [ct.create_string_buffer(BMI_MAX_VAR_NAME) for _ in range(count)]
+        pointers = (ct.c_char_p * count)(*(ct.cast(b, ct.c_char_p) for b in buffers))
+        self._call(function, pointers)
+        return tuple(b.value.decode() for b in buffers)
+
+    def _fill(self, array, dtype, count, what, call):
+        """Let call(address) write count values of dtype, into the caller's
+        array, and return the array."""
+        if not isinstance(array, np.ndarray):
+            raise TypeError(f"{what}: expected a numpy array, not {type(array).__name__}")
+        if array.size != count:
+            if count == 0:
+                # a function that does not apply to the grid has no values:
+                # its failure is the error to report
+                empty = np.empty(0, dtype=dtype)
+                call(empty.ctypes.data)
+            raise ValueError(f"{what}: the array has {array.size} elements, "
+                             f"but the result has {count}")
+        if array.dtype == dtype and array.flags.c_contiguous and array.flags.writeable:
+            call(array.ctypes.data)
+        else:
+            if not np.can_cast(dtype, array.dtype, casting="same_kind"):
+                raise TypeError(f"{what}: the result is {dtype.name}, "
+                                f"which an array of {array.dtype.name} cannot hold")
+            buffer = np.empty(count, dtype=dtype)
+            call(buffer.ctypes.data)
+            np.copyto(array, buffer.reshape(array.shape))
+        return array
+
+    @staticmethod
+    def _values(values, dtype, what):
+        """The caller's values as a flat, contiguous array of dtype."""
+        values = np.asarray(values)
+        if not np.can_cast(values.dtype, dtype, casting="same_kind"):
+            raise TypeError(f"{what}: values of {values.dtype.name} cannot be "
+                            f"stored in a variable of {dtype.name}")
+        return np.ascontiguousarray(values, dtype=dtype).reshape(-1)
+
+    @staticmethod
+    def _indices(inds, what):
+        """The caller's indices as a flat, contiguous array of C ints."""
+        inds = np.asarray(inds)
+        if inds.size and inds.dtype.kind not in "iu":
+            raise TypeError(f"{what}: indices must be integers, not {inds.dtype.name}")
+        limits = np.iinfo(np.intc)
+        if inds.size and (inds.min() < limits.min or inds.max() > limits.max):
+            raise IndexError(f"{what}: an index does not fit in a C int")
+        return np.ascontiguousarray(inds, dtype=np.intc).reshape(-1)
+
+    def _dtype(self, name):
+        c_type = self._string("get_var_type", BMI_MAX_TYPE_NAME, _c_name(name),
+                              what=f"get_var_type('{name}')")
+        try:
+            return _DTYPES[c_type]
+        except KeyError:
+            raise RuntimeError(f"WRF-Hydro BMI: variable '{name}' has the type "
+                               f"'{c_type}', which numpy has no name for") from None
+
+    def _var_size(self, name):
+        return self.get_grid_size(self.get_var_grid(name))
+
+    # The number of values the grid functions write, worked out as the C
+    # binding works it out (coordinate_count and face_connectivity_count in
+    # bmi_wrf_hydro_nwm_bind_c.f90)
+
+    def _coordinate_count(self, grid, dim):
+        rank = self.get_grid_rank(grid)
+        if dim > rank:
+            return 0
+        if self.get_grid_type(grid) in ("uniform_rectilinear", "rectilinear"):
+            shape = self.get_grid_shape(grid, np.empty(rank, dtype=np.intc))
+            return int(shape[rank - dim])
+        return self.get_grid_node_count(grid)
+
+    def _face_connectivity_count(self, grid):
+        nodes_per_face = np.empty(self.get_grid_face_count(grid), dtype=np.intc)
+        return int(self.get_grid_nodes_per_face(grid, nodes_per_face).sum())
+
+    def _grid_array(self, function, grid, array, dtype, count):
+        return self._fill(array, np.dtype(dtype), count, f"{function}({grid})",
+                          lambda address: self._call(function, grid, address,
+                                                     what=f"{function}({grid})"))
+
+    # --- initialize, run, finalize ---
+
+    def initialize(self, config_file: str = "") -> None:
+        """Start the model. config_file is the run directory, or a file in
+        it: namelist.hrldas, or a file with the BMI's settings in a namelist
+        group &wrf_hydro_bmi. "" (or None) means the current directory."""
+        config = os.fsencode(os.fspath(config_file)) if config_file else b""
+        self._call("initialize", config, what=f"initialize('{config.decode()}')")
+
+    def update(self) -> None:
+        self._call("update")
+
+    def update_until(self, time: float) -> None:
+        self._call("update_until", float(time), what=f"update_until({time})")
+
+    def finalize(self) -> None:
+        self._call("finalize")
+
+    # --- model information ---
+
+    def get_component_name(self) -> str:
+        return self._string("get_component_name", BMI_MAX_COMPONENT_NAME)
+
+    def get_input_item_count(self) -> int:
+        return self._int("get_input_item_count")
+
+    def get_output_item_count(self) -> int:
+        return self._int("get_output_item_count")
+
+    def get_input_var_names(self) -> tuple[str, ...]:
+        return self._names("get_input_var_names", self.get_input_item_count())
+
+    def get_output_var_names(self) -> tuple[str, ...]:
+        return self._names("get_output_var_names", self.get_output_item_count())
+
+    # --- variable information ---
+
+    def get_var_grid(self, name: str) -> int:
+        return self._int("get_var_grid", _c_name(name), what=f"get_var_grid('{name}')")
+
+    def get_var_type(self, name: str) -> str:
+        return self._dtype(name).name
+
+    def get_var_units(self, name: str) -> str:
+        return self._string("get_var_units", BMI_MAX_UNITS_NAME, _c_name(name),
+                            what=f"get_var_units('{name}')")
+
+    def get_var_itemsize(self, name: str) -> int:
+        return self._int("get_var_itemsize", _c_name(name), what=f"get_var_itemsize('{name}')")
+
+    def get_var_nbytes(self, name: str) -> int:
+        return self._int("get_var_nbytes", _c_name(name), what=f"get_var_nbytes('{name}')")
+
+    def get_var_location(self, name: str) -> str:
+        return self._string("get_var_location", BMI_MAX_LOCATION_NAME, _c_name(name),
+                            what=f"get_var_location('{name}')")
+
+    # --- time ---
+
+    def get_current_time(self) -> float:
+        return self._double("get_current_time")
+
+    def get_start_time(self) -> float:
+        return self._double("get_start_time")
+
+    def get_end_time(self) -> float:
+        return self._double("get_end_time")
+
+    def get_time_units(self) -> str:
+        return self._string("get_time_units", BMI_MAX_UNITS_NAME)
+
+    def get_time_step(self) -> float:
+        return self._double("get_time_step")
+
+    # --- values ---
+
+    def get_value(self, name: str, dest: np.ndarray) -> np.ndarray:
+        """Copy the variable's values into dest, which has a value per node
+        of its grid, and return dest."""
+        what = f"get_value('{name}')"
+        return self._fill(dest, self._dtype(name), self._var_size(name), what,
+                          lambda address: self._call("get_value", _c_name(name), address,
+                                                     what=what))
+
+    def get_value_ptr(self, name: str) -> np.ndarray:
+        """A flat numpy array on the variable's values in the model's memory,
+        valid until finalize. Writing to it changes the model's values."""
+        what = f"get_value_ptr('{name}')"
+        dtype = self._dtype(name)
+        count = self._var_size(name)
+        address = ct.c_void_p()
+        self._call("get_value_ptr", _c_name(name), ct.byref(address), what=what)
+        if not address.value:
+            if count > 0:
+                raise RuntimeError(f"WRF-Hydro BMI: {what} gave NULL for {count} values")
+            return np.empty(0, dtype=dtype)
+        return np.ctypeslib.as_array((_CTYPES[dtype] * count).from_address(address.value))
+
+    def get_value_at_indices(self, name: str, dest: np.ndarray, inds: np.ndarray) -> np.ndarray:
+        """Copy the values at the 0-based indices inds into dest, which has a
+        value per index, and return dest."""
+        what = f"get_value_at_indices('{name}')"
+        inds = self._indices(inds, what)
+        return self._fill(dest, self._dtype(name), inds.size, what,
+                          lambda address: self._call("get_value_at_indices", _c_name(name),
+                                                     address, inds.ctypes.data, inds.size,
+                                                     what=what))
+
+    def set_value(self, name: str, src: np.ndarray) -> None:
+        """Set the variable's values: src has a value per node of its grid."""
+        what = f"set_value('{name}')"
+        values = self._values(src, self._dtype(name), what)
+        count = self._var_size(name)
+        if values.size != count:
+            raise ValueError(f"{what}: {values.size} values for a variable of {count}")
+        self._call("set_value", _c_name(name), values.ctypes.data, what=what)
+
+    def set_value_at_indices(self, name: str, inds: np.ndarray, src: np.ndarray) -> None:
+        """Set the values at the 0-based indices inds: src has a value per
+        index."""
+        what = f"set_value_at_indices('{name}')"
+        inds = self._indices(inds, what)
+        values = self._values(src, self._dtype(name), what)
+        if values.size != inds.size:
+            raise ValueError(f"{what}: {inds.size} indices but {values.size} values")
+        self._call("set_value_at_indices", _c_name(name), inds.ctypes.data, inds.size,
+                   values.ctypes.data, what=what)
+
+    # --- grids ---
+
+    def get_grid_rank(self, grid: int) -> int:
+        return self._int("get_grid_rank", grid, what=f"get_grid_rank({grid})")
+
+    def get_grid_size(self, grid: int) -> int:
+        return self._int("get_grid_size", grid, what=f"get_grid_size({grid})")
+
+    def get_grid_type(self, grid: int) -> str:
+        return self._string("get_grid_type", BMI_MAX_TYPE_NAME, grid,
+                            what=f"get_grid_type({grid})")
+
+    def get_grid_shape(self, grid: int, shape: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_shape", grid, shape, np.intc,
+                                self.get_grid_rank(grid))
+
+    def get_grid_spacing(self, grid: int, spacing: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_spacing", grid, spacing, np.float64,
+                                self.get_grid_rank(grid))
+
+    def get_grid_origin(self, grid: int, origin: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_origin", grid, origin, np.float64,
+                                self.get_grid_rank(grid))
+
+    def get_grid_x(self, grid: int, x: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_x", grid, x, np.float64,
+                                self._coordinate_count(grid, 1))
+
+    def get_grid_y(self, grid: int, y: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_y", grid, y, np.float64,
+                                self._coordinate_count(grid, 2))
+
+    def get_grid_z(self, grid: int, z: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_z", grid, z, np.float64,
+                                self._coordinate_count(grid, 3))
+
+    def get_grid_node_count(self, grid: int) -> int:
+        return self._int("get_grid_node_count", grid, what=f"get_grid_node_count({grid})")
+
+    def get_grid_edge_count(self, grid: int) -> int:
+        return self._int("get_grid_edge_count", grid, what=f"get_grid_edge_count({grid})")
+
+    def get_grid_face_count(self, grid: int) -> int:
+        return self._int("get_grid_face_count", grid, what=f"get_grid_face_count({grid})")
+
+    def get_grid_edge_nodes(self, grid: int, edge_nodes: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_edge_nodes", grid, edge_nodes, np.intc,
+                                2 * self.get_grid_edge_count(grid))
+
+    def get_grid_face_edges(self, grid: int, face_edges: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_face_edges", grid, face_edges, np.intc,
+                                self._face_connectivity_count(grid))
+
+    def get_grid_face_nodes(self, grid: int, face_nodes: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_face_nodes", grid, face_nodes, np.intc,
+                                self._face_connectivity_count(grid))
+
+    def get_grid_nodes_per_face(self, grid: int, nodes_per_face: np.ndarray) -> np.ndarray:
+        return self._grid_array("get_grid_nodes_per_face", grid, nodes_per_face, np.intc,
+                                self.get_grid_face_count(grid))

@@ -24,9 +24,17 @@ module module_NoahMP_hrldas_driver
 !#endif
 
 #ifdef WRF_HYDRO
-   REAL,    allocatable, DIMENSION(:,:)   :: infxsrt,sfcheadrt
-   ! TARGET: the BMI points into soldrain and moddrain (src/CPL/BMI_cpl)
+   ! TARGET: the BMI points into these (src/CPL/BMI_cpl)
+   REAL,    allocatable, TARGET, DIMENSION(:,:)   :: infxsrt,sfcheadrt
    REAL,    allocatable, TARGET, DIMENSION(:,:) :: soldrain, moddrain
+   ! The BMI's forcing mode (src/CPL/BMI_cpl/README.md):
+   ! land_driver_exe takes the forcing from these arrays, which the BMI's
+   ! host sets, instead of reading the LDASIN files. The BMI allocates them,
+   ! and sets forcing_from_bmi, only in that mode. They hold what the LDASIN
+   ! fields of the same names hold.
+   logical :: forcing_from_bmi = .false.
+   REAL,    allocatable, TARGET, DIMENSION(:,:) :: bmi_T2D, bmi_Q2D, bmi_U2D, bmi_V2D, &
+        bmi_PSFC, bmi_LWDOWN, bmi_SWDOWN, bmi_RAINRATE
    !LRK - Remove HRLDAS_ini_typ for WRF-Hydro
    integer :: forc_typ, snow_assim, HRLDAS_ini_typ
    !integer :: forc_typ, snow_assim
@@ -39,7 +47,8 @@ module module_NoahMP_hrldas_driver
    integer :: kk
    !integer  :: finemesh, finemesh_factor
  ! INOUT (new accumulator variables for output water balance)
-   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  ACCPRCP ! accumulated precip [mm]
+   ! TARGET: the BMI points into ACCPRCP (src/CPL/BMI_cpl)
+   REAL,    ALLOCATABLE, TARGET, DIMENSION(:,:)    ::  ACCPRCP ! accumulated precip [mm]
    REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  ACCECAN  ! accumulated canopy evap [mm]
    REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  ACCETRAN ! accumulated transpiration [mm]
    REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  ACCEDIR ! accumulated direct soil evap [mm]
@@ -171,16 +180,19 @@ module module_NoahMP_hrldas_driver
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  GRDFLX    ! ground/snow heat flux [W m-2]
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  SMSTAV    ! soil moisture avail. [not used]
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  SMSTOT    ! total soil water [mm][not used]
-  REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  SFCRUNOFF ! accumulated surface runoff [m]
-  REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  UDRUNOFF  ! accumulated sub-surface runoff [m]
+  ! TARGET: the BMI points into SFCRUNOFF, UDRUNOFF, SMOIS, SH2O and TSLB
+  ! (src/CPL/BMI_cpl). The runoffs are in mm: RUNSF*DT and RUNSB*DT, in
+  ! mm s-1 times s (module_sf_noahmpdrv.F), as the LDASOUT files say.
+  REAL,    ALLOCATABLE, TARGET, DIMENSION(:,:)    ::  SFCRUNOFF ! accumulated surface runoff [mm]
+  REAL,    ALLOCATABLE, TARGET, DIMENSION(:,:)    ::  UDRUNOFF  ! accumulated sub-surface runoff [mm]
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  ACMODDRAIN  ! accumulated modflow drain [m]
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  MODDRAINout  ! modflow drain [m]
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  ALBEDO    ! total grid albedo []
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  SNOWC     ! snow cover fraction []
   REAL,    ALLOCATABLE, DIMENSION(:,:,:)  ::  SMOISEQ   ! volumetric soil moisture [m3/m3]
-  REAL,    ALLOCATABLE, DIMENSION(:,:,:)  ::  SMOIS     ! volumetric soil moisture [m3/m3]
-  REAL,    ALLOCATABLE, DIMENSION(:,:,:)  ::  SH2O      ! volumetric liquid soil moisture [m3/m3]
-  REAL,    ALLOCATABLE, DIMENSION(:,:,:)  ::  TSLB      ! soil temperature [K]
+  REAL,    ALLOCATABLE, TARGET, DIMENSION(:,:,:)  ::  SMOIS     ! volumetric soil moisture [m3/m3]
+  REAL,    ALLOCATABLE, TARGET, DIMENSION(:,:,:)  ::  SH2O      ! volumetric liquid soil moisture [m3/m3]
+  REAL,    ALLOCATABLE, TARGET, DIMENSION(:,:,:)  ::  TSLB      ! soil temperature [K]
 !  REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  SNOW      ! snow water equivalent [mm] ** (sometime) PROGNOSTIC VARIABLE
 !  REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  SNOWH     ! physical snow depth [m] ** (sometime) PROGNOSTIC VARIABLE
   REAL,    ALLOCATABLE, DIMENSION(:,:)    ::  CANWAT    ! total canopy water + ice [mm]
@@ -1726,6 +1738,23 @@ end subroutine land_driver_ini
 
 
 #ifdef WRF_HYDRO
+
+     ! The BMI's forcing mode: take the forcing that the BMI's host has set,
+     ! as the LDASIN files would give it, instead of reading the files. The
+     ! frozen part of precipitation, which the land model uses only with
+     ! PCP_PARTITION_OPTION = 4, is not part of it.
+     if (forcing_from_bmi) then
+        T_PHY(:,1,:)   = bmi_T2D
+        QV_CURR(:,1,:) = bmi_Q2D
+        U_PHY(:,1,:)   = bmi_U2D
+        V_PHY(:,1,:)   = bmi_V2D
+        P8W(:,1,:)     = bmi_PSFC
+        GLW            = bmi_LWDOWN
+        SWDOWN         = bmi_SWDOWN
+        RAINBL_tmp     = bmi_RAINRATE
+        SNOWBL         = 0.0
+        goto 991
+     endif
 
      if(wrf_hydro%finemesh .ne. 0) goto 991
 
