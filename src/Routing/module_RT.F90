@@ -1360,6 +1360,8 @@ subroutine LandRT_ini(did)
 
            !Temporary hardwire...
            rt_domain(did)%z_gwsubbas = 1.     ! This gets updated with spun-up GW level in GWBUCKPARM.TBL
+           ! no outflow before the first step computes it, as with UDMP_OPT = 1
+           rt_domain(did)%qout_gwsubbas = 0.
 
            call read_GWBUCKPARM(trim(nlst(did)%GWBUCKPARM_file),rt_domain(did)%numbasns,   &
                 rt_domain(did)%gnumbasns, rt_domain(did)%basnsInd, &
